@@ -148,11 +148,7 @@ mod unix {
 
     pub(super) fn load(storage: &Storage) -> Result<Identity, IdentityError> {
         let root = storage.root();
-        let directory = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
-            .open(root)?;
-        Storage::validate_root(&directory.metadata()?)?;
+        let directory = storage.open_validated_root()?;
         let private = root.join("identity");
         let public = root.join("identity.pub");
         let existing = open(&private)?;

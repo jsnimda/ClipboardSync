@@ -1,4 +1,5 @@
 use clipsync_core::{Identity, Storage};
+mod trust;
 use std::{
     env,
     ffi::OsString,
@@ -6,10 +7,11 @@ use std::{
     process::ExitCode,
 };
 
-const HELP: &str = "Usage: clipsync [identity | --help | -h]
+const HELP: &str = "Usage: clipsync [identity | trust | --help | -h]
 
 Commands:
   identity    Show the local device identity
+  trust       Manage peer trust (see clipsync trust --help)
   -h, --help  Show this help
 ";
 
@@ -17,6 +19,7 @@ Commands:
 enum Command {
     Help,
     Identity,
+    Trust(trust::Action),
 }
 
 fn parse_command(mut args: impl Iterator<Item = OsString>) -> Result<Command, String> {
@@ -24,6 +27,7 @@ fn parse_command(mut args: impl Iterator<Item = OsString>) -> Result<Command, St
         None => Command::Help,
         Some(arg) if arg == "-h" || arg == "--help" => Command::Help,
         Some(arg) if arg == "identity" => Command::Identity,
+        Some(arg) if arg == "trust" => return trust::parse(args).map(Command::Trust),
         Some(arg) => return Err(format!("unknown command {arg:?}")),
     };
     if let Some(arg) = args.next() {
@@ -60,6 +64,7 @@ fn main() -> ExitCode {
             .write_all(HELP.as_bytes())
             .map_err(|err| err.to_string()),
         Ok(Command::Identity) => show_identity(),
+        Ok(Command::Trust(action)) => trust::run(action),
         Err(err) => Err(format!("{err}\n\n{HELP}")),
     };
     match result {

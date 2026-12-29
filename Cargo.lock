@@ -102,6 +102,8 @@ name = "clipsync-cli"
 version = "0.1.0"
 dependencies = [
  "clipsync-core",
+ "ssh-key",
+ "tempfile",
 ]
 
 [[package]]

@@ -3,7 +3,7 @@ use std::fs::{self, DirBuilder};
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Storage {
     root: PathBuf,
 }
@@ -74,6 +74,17 @@ impl Storage {
             }
         }
         Ok(())
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn open_validated_root(&self) -> io::Result<fs::File> {
+        use std::os::unix::fs::OpenOptionsExt;
+        let directory = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(&self.root)?;
+        Self::validate_root(&directory.metadata()?)?;
+        Ok(directory)
     }
 
     pub fn root(&self) -> &Path {
