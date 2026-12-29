@@ -4,3 +4,11 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+directories = "6.0.0"
+ssh-key = { version = "0.7.1", default-features = false, features = ["std", "ed25519", "getrandom"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+zeroize = "1"
+
+tempfile = "3.27.0"
