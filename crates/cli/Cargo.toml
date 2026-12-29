@@ -1,0 +1,11 @@
+[package]
+name = "clipsync-cli"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "clipsync"
+path = "src/main.rs"
+
+[dependencies]
+clipsync-core.workspace = true

@@ -1,0 +1,6 @@
+[package]
+name = "clipsync-core"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]

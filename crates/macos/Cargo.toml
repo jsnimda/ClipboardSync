@@ -1,0 +1,7 @@
+[package]
+name = "clipsync-macos"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+clipsync-core.workspace = true
