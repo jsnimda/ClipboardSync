@@ -4,3 +4,4 @@ pub mod identity;
 pub use identity::{Identity, IdentityError};
 pub mod trust;
 pub use trust::{TrustError, TrustStatus, TrustStore};
+pub mod transport;

@@ -48,6 +48,13 @@ impl From<ssh_key::Error> for IdentityError {
 }
 
 impl Identity {
+    pub(crate) fn ed25519(&self) -> Result<&ssh_key::private::Ed25519Keypair, IdentityError> {
+        self.0
+            .key_data()
+            .ed25519()
+            .ok_or(IdentityError::InvalidPrivateKey)
+    }
+
     pub fn load_or_create(storage: &Storage) -> Result<Self, IdentityError> {
         #[cfg(unix)]
         return unix::load(storage);

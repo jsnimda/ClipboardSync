@@ -5,10 +5,17 @@ edition.workspace = true
 
 [dependencies]
 directories = "6.0.0"
+ed25519 = { version = "3.0.0", default-features = false, features = ["alloc", "pkcs8", "zeroize"] }
+quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio", "rustls-ring", "bloom"] }
+rustls = { version = "0.23.49", default-features = false, features = ["std", "ring"] }
 ssh-key = { version = "0.7.1", default-features = false, features = ["std", "ed25519", "getrandom"] }
+tokio = { version = "1.55.1", default-features = false, features = ["rt-multi-thread", "macros", "net", "time"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 zeroize = "1"
 
 tempfile = "3.27.0"
+
+[dev-dependencies]
+ed25519-dalek = { version = "3.0.0", default-features = false }
