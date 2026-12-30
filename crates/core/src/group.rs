@@ -1,5 +1,7 @@
 use std::{collections::BTreeSet, fmt, io};
 
+pub const MAX_GROUP_MEMBERS: usize = 64;
+
 /// Canonical Ed25519 public key bytes. Possession of an ID implies no trust.
 pub type DeviceId = [u8; 32];
 
@@ -41,12 +43,17 @@ pub struct MembershipSnapshot {
 }
 
 impl MembershipSnapshot {
-    fn new(
+    /// Validates structure only. A valid snapshot establishes neither authenticated
+    /// membership nor admission authorization.
+    pub(crate) fn new(
         session_id: GroupSessionId,
         epoch: MembershipEpoch,
         members: BTreeSet<DeviceId>,
     ) -> io::Result<Self> {
-        if members.is_empty() || (members.len() == 1) != (epoch == MembershipEpoch::INITIAL) {
+        if members.is_empty()
+            || members.len() > MAX_GROUP_MEMBERS
+            || (members.len() == 1) != (epoch == MembershipEpoch::INITIAL)
+        {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "invalid membership size or epoch",
@@ -91,6 +98,7 @@ pub enum MembershipError {
     InconsistentSession,
     OverlappingMembership,
     UnsupportedMerge,
+    GroupFull,
     EpochOverflow,
     InvalidProposal,
 }
@@ -101,6 +109,7 @@ impl fmt::Display for MembershipError {
             Self::InconsistentSession => "snapshots disagree for the same session",
             Self::OverlappingMembership => "distinct sessions share members",
             Self::UnsupportedMerge => "merging multi-member groups is unsupported",
+            Self::GroupFull => "group is full",
             Self::EpochOverflow => "membership epoch overflow",
             Self::InvalidProposal => "invalid proposed membership",
         })
@@ -134,6 +143,9 @@ pub fn plan_join(
         (_, 1) => (first.session_id, first.epoch),
         _ => return Err(MembershipError::UnsupportedMerge),
     };
+    if first.member_count() + second.member_count() > MAX_GROUP_MEMBERS {
+        return Err(MembershipError::GroupFull);
+    }
     let next_epoch = epoch
         .value()
         .checked_add(1)
@@ -289,6 +301,58 @@ mod tests {
         assert_eq!(plan_join(first, second), expected);
         assert_eq!(plan_join(second, first), expected);
         assert_eq!((first, second), (&original.0, &original.1));
+    }
+
+    #[test]
+    fn snapshot_enforces_member_limit() {
+        let session = GroupSessionId::from_bytes(A);
+        let mut members: BTreeSet<_> = (0..MAX_GROUP_MEMBERS).map(|id| [id as u8; 32]).collect();
+        let full = MembershipSnapshot::new(session, MembershipEpoch(1), members.clone()).unwrap();
+        assert_eq!(full.member_count(), MAX_GROUP_MEMBERS);
+        members.insert([MAX_GROUP_MEMBERS as u8; 32]);
+        let error = MembershipSnapshot::new(session, MembershipEpoch(1), members).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn joins_at_capacity_boundary() {
+        let members: Vec<_> = (0..MAX_GROUP_MEMBERS).map(|id| [id as u8; 32]).collect();
+        let (last, rest) = members.split_last().unwrap();
+        let full = snapshot(1, 8, &members);
+        check_join(
+            &snapshot(1, 7, rest),
+            &snapshot(2, 0, &[*last]),
+            Ok(JoinPlan::Proposed(full.clone())),
+        );
+        check_join(&full, &full.clone(), Ok(JoinPlan::AlreadySameGroup));
+        let candidate = snapshot(2, 0, &[[MAX_GROUP_MEMBERS as u8; 32]]);
+        check_join(&full, &candidate, Err(MembershipError::GroupFull));
+        check_join(
+            &snapshot(1, u64::MAX, &members),
+            &candidate,
+            Err(MembershipError::GroupFull),
+        );
+    }
+
+    #[test]
+    fn structural_errors_precede_capacity() {
+        let members: Vec<_> = (0..MAX_GROUP_MEMBERS).map(|id| [id as u8; 32]).collect();
+        let full = snapshot(1, u64::MAX, &members);
+        check_join(
+            &full,
+            &snapshot(1, 0, &[A]),
+            Err(MembershipError::InconsistentSession),
+        );
+        check_join(
+            &full,
+            &snapshot(2, 0, &[A]),
+            Err(MembershipError::OverlappingMembership),
+        );
+        check_join(
+            &full,
+            &snapshot(2, 1, &[[254; 32], [255; 32]]),
+            Err(MembershipError::UnsupportedMerge),
+        );
     }
 
     #[test]

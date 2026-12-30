@@ -7,6 +7,6 @@ pub use trust::{ForgetPolicy, TrustError, TrustStatus, TrustStore};
 pub mod group;
 pub mod transport;
 pub use group::{
-    DeviceId, Group, GroupSessionId, JoinPlan, MembershipEpoch, MembershipError,
+    DeviceId, Group, GroupSessionId, JoinPlan, MAX_GROUP_MEMBERS, MembershipEpoch, MembershipError,
     MembershipSnapshot, plan_join,
 };
