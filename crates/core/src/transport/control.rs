@@ -166,6 +166,81 @@ pub struct PairingContext {
     _nonces: [Zeroizing<[u8; 32]>; 2],
 }
 
+const SAS_LABEL: &[u8] = b"ClipboardSync pairing sas v1";
+
+/// Owns the connection and its verification code until dropped.
+/// Dropping this state closes the connection and clears the retained code.
+pub struct PairingVerification {
+    control: ControlConnection,
+    code: Zeroizing<[u8; 6]>,
+}
+
+impl PairingContext {
+    fn sas_context(&self) -> Zeroizing<[u8; 128]> {
+        let mut context = Zeroizing::new([0; 128]);
+        context[..64].copy_from_slice(&self._keys);
+        context[64..96].copy_from_slice(&*self._nonces[0]);
+        context[96..].copy_from_slice(&*self._nonces[1]);
+        context
+    }
+
+    /// Derives a connection-bound code locally. Failure closes the connection.
+    /// Derivation alone does not authenticate the intended device or grant trust.
+    pub fn derive_verification(self) -> io::Result<PairingVerification> {
+        let control = &self._exchange.control;
+        let mut output = Zeroizing::new([0; 32]);
+        control
+            .owner
+            .0
+            .connection
+            .connection()
+            .export_keying_material(&mut *output, SAS_LABEL, &*self.sas_context())
+            .map_err(|_| io::Error::other("pairing verification exporter failed"))?;
+        Ok(PairingVerification {
+            control: self._exchange.control,
+            code: verification_code(&output)?,
+        })
+    }
+}
+
+fn verification_code(output: &[u8; 32]) -> io::Result<Zeroizing<[u8; 6]>> {
+    for bytes in output.as_chunks::<4>().0 {
+        let candidate = u32::from_be_bytes(*bytes);
+        if candidate >= 4_294_000_000 {
+            continue;
+        }
+        let mut value = candidate % 1_000_000;
+        let mut code = Zeroizing::new([0; 6]);
+        for digit in code.iter_mut().rev() {
+            *digit = b'0' + (value % 10) as u8;
+            value /= 10;
+        }
+        return Ok(code);
+    }
+    Err(io::Error::other(
+        "pairing verification candidates exhausted",
+    ))
+}
+
+impl PairingVerification {
+    /// Returns the listener's code as `XXX XXX`. Connectors receive `None`.
+    /// The caller is responsible for handling the verification material and
+    /// limiting the lifetime of the returned string.
+    pub fn display_code(&self) -> Option<String> {
+        if self.control.owner.0.connection.connection().side() != quinn::Side::Server {
+            return None;
+        }
+        let mut formatted = String::with_capacity(7);
+        for (index, digit) in self.code.iter().enumerate() {
+            if index == 3 {
+                formatted.push(' ');
+            }
+            formatted.push(char::from(*digit));
+        }
+        Some(formatted)
+    }
+}
+
 fn commitment(role: u8, keys: &[u8; 64], binding: &[u8; 32], nonce: &[u8; 32]) -> [u8; 32] {
     use sha2::{Digest, Sha256};
     let mut hash = Sha256::new();
@@ -560,6 +635,32 @@ mod tests {
     }
 
     #[test]
+    fn verification_vectors() {
+        for (candidate, expected) in [
+            (0u32, b"000000"),
+            (42, b"000042"),
+            (999_999, b"999999"),
+            (4_293_999_999, b"999999"),
+            (0x01020304, b"909060"),
+        ] {
+            let mut output = [0; 32];
+            output[..4].copy_from_slice(&candidate.to_be_bytes());
+            assert_eq!(&*verification_code(&output).unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn verification_rejection_sampling() {
+        let mut output = [255; 32];
+        output[..4].copy_from_slice(&4_294_000_000u32.to_be_bytes());
+        assert!(verification_code(&output).is_err());
+        output[28..].copy_from_slice(&7u32.to_be_bytes());
+        assert_eq!(&*verification_code(&output).unwrap(), b"000007");
+        output[8..12].copy_from_slice(&123u32.to_be_bytes());
+        assert_eq!(&*verification_code(&output).unwrap(), b"000123");
+    }
+
+    #[test]
     fn commitment_vector() {
         let keys = std::array::from_fn(|i| i as u8);
         let binding = std::array::from_fn(|i| 64 + i as u8);
@@ -611,7 +712,38 @@ mod tests {
                 assert!(a._binding == b._binding && a._nonces == b._nonces);
                 assert!(previous != Some(a._binding.clone()));
                 previous = Some(a._binding.clone());
-                drop(a);
+                if trust.0 == PeerTrust::Unknown {
+                    drop(a);
+                    closed(&remote).await;
+                } else {
+                    assert_eq!(SAS_LABEL, b"ClipboardSync pairing sas v1");
+                    let mut expected = Zeroizing::new([0; 128]);
+                    expected[..32].copy_from_slice(&b._exchange.control.owner.0.connection.local);
+                    expected[32..64].copy_from_slice(&a._exchange.control.owner.0.connection.local);
+                    expected[64..96].copy_from_slice(&*a._nonces[0]);
+                    expected[96..].copy_from_slice(&*a._nonces[1]);
+                    assert!(a.sas_context() == expected && b.sas_context() == expected);
+                    let mut output = Zeroizing::new([0; 32]);
+                    remote
+                        .export_keying_material(
+                            &mut *output,
+                            b"ClipboardSync pairing sas v1",
+                            &*expected,
+                        )
+                        .unwrap();
+                    let a = a.derive_verification().unwrap();
+                    let b = b.derive_verification().unwrap();
+                    assert!(a.code == b.code && b.code == verification_code(&output).unwrap());
+                    assert!(a.display_code().is_none());
+                    let display = b.display_code().unwrap();
+                    assert!(display.len() == 7 && display.as_bytes()[3] == b' ');
+                    assert!(
+                        display.as_bytes()[..3] == b.code[..3]
+                            && display.as_bytes()[4..] == b.code[3..]
+                    );
+                    drop(a);
+                    closed(&remote).await;
+                }
                 closed(&remote).await;
                 let other = Storage::open(fixture.0.path().join("server")).unwrap();
                 let identity = Identity::load_or_create(&fixture.1).unwrap();
