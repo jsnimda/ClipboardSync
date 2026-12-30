@@ -1,5 +1,5 @@
 mod control;
-pub use control::{ControlConnection, ControlMessage};
+pub use control::{ControlConnection, ControlMessage, TrustExchange};
 mod authorization;
 mod endpoint;
 pub(crate) mod framing;

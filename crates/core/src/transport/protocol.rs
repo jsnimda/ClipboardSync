@@ -1,3 +1,4 @@
+use super::PeerTrust;
 use serde::{
     Deserialize, Deserializer,
     de::{Error, SeqAccess, Visitor},
@@ -10,12 +11,14 @@ pub(crate) const MAX_CONTROL_PAYLOAD: usize = 64 * 1024;
 const HELLO: u8 = 1;
 const PING: u8 = 2;
 const PONG: u8 = 3;
+const TRUST_STATUS: u8 = 4;
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum ControlMessage {
     Hello { protocol_version: u16 },
     Ping { request_id: u64 },
     Pong { request_id: u64 },
+    TrustStatus(PeerTrust),
 }
 
 #[derive(Debug)]
@@ -52,6 +55,13 @@ pub(crate) fn encode(message: &ControlMessage) -> Result<Vec<u8>, ProtocolError>
         ControlMessage::Hello { protocol_version } => (HELLO, (u64::from(protocol_version),)),
         ControlMessage::Ping { request_id } => (PING, (request_id,)),
         ControlMessage::Pong { request_id } => (PONG, (request_id,)),
+        ControlMessage::TrustStatus(trust) => (
+            TRUST_STATUS,
+            (match trust {
+                PeerTrust::Unknown => 0,
+                PeerTrust::Trusted => 1,
+            },),
+        ),
     };
     let payload = rmp_serde::to_vec(&wire).map_err(ProtocolError::Encode)?;
     if payload.len() > MAX_CONTROL_PAYLOAD {
@@ -100,6 +110,11 @@ impl<'de> Deserialize<'de> for ControlMessage {
                     }),
                     PING => Ok(ControlMessage::Ping { request_id: value }),
                     PONG => Ok(ControlMessage::Pong { request_id: value }),
+                    TRUST_STATUS => match value {
+                        0 => Ok(ControlMessage::TrustStatus(PeerTrust::Unknown)),
+                        1 => Ok(ControlMessage::TrustStatus(PeerTrust::Trusted)),
+                        _ => Err(Error::custom("unsupported trust status")),
+                    },
                     _ => Err(Error::custom("unknown control message type")),
                 }
             }
@@ -201,10 +216,39 @@ mod tests {
     }
 
     #[test]
+    fn trust_status_bytes() {
+        for (trust, bytes) in [
+            (PeerTrust::Unknown, [0x92, 4, 0x91, 0]),
+            (PeerTrust::Trusted, [0x92, 4, 0x91, 1]),
+        ] {
+            assert_eq!(encode(&TrustStatus(trust)).unwrap(), bytes);
+            assert_eq!(decode(&bytes).unwrap(), TrustStatus(trust));
+        }
+    }
+
+    #[test]
+    fn invalid_trust_status() {
+        reject(&[
+            &[0x92, 4, 0x91, 2],
+            &[0x92, 4, 0x91, 0xff],
+            &[0x92, 4, 0x91, 0xcd, 1, 0],
+            &[0x92, 4, 0x91, 0xc3],
+            &[0x92, 4, 0x91, 0xc0],
+            &[0x92, 4, 0x91, 0xca, 0, 0, 0, 0],
+            &[0x92, 4, 0x90],
+            &[0x92, 4, 0x92, 1, 0],
+            &[0x92, 4, 1],
+            &[0x92, 4, 0xc4, 1, 1],
+            &[0x92, 4, 0x91],
+            &[0x92, 4, 0x91, 1, 0],
+        ]);
+    }
+
+    #[test]
     fn invalid_identifiers_and_fields() {
         reject(&[
             &[0x92, 0, 0x91, 1],
-            &[0x92, 4, 0x91, 1],
+            &[0x92, 5, 0x91, 1],
             &[0x92, 0xcd, 1, 2, 0x91, 1],
             &[0x92, 0xff, 0x91, 1],
             &[0x92, 1, 0x91, 0xce, 0, 1, 0, 0],

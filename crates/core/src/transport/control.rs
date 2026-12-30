@@ -7,7 +7,10 @@ use std::{io, time::Duration};
 use super::{CONTROL_FAILED, SHUTDOWN};
 const ESTABLISHMENT_TIMEOUT: Duration = Duration::from_secs(10);
 
-use tokio::{sync::mpsc, task::JoinHandle};
+use tokio::{
+    sync::{mpsc, oneshot},
+    task::JoinHandle,
+};
 
 const OUTGOING_CAPACITY: usize = 32;
 const INCOMING_CAPACITY: usize = 32;
@@ -28,26 +31,16 @@ impl From<ControlMessage> for WireMessage {
     }
 }
 
-impl TryFrom<WireMessage> for ControlMessage {
-    type Error = io::Error;
-
-    fn try_from(message: WireMessage) -> io::Result<Self> {
-        match message {
-            WireMessage::Ping { request_id } => Ok(Self::Ping { request_id }),
-            WireMessage::Pong { request_id } => Ok(Self::Pong { request_id }),
-            WireMessage::Hello { .. } => Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "unexpected Hello after establishment",
-            )),
-        }
-    }
+struct WriteRequest {
+    message: WireMessage,
+    written: Option<oneshot::Sender<()>>,
 }
 
 /// Diagnostic messages are available to both trust levels without group admission.
 pub struct ControlConnection {
     owner: ControlOwner,
-    outgoing: mpsc::Sender<ControlMessage>,
-    incoming: mpsc::Receiver<ControlMessage>,
+    outgoing: mpsc::Sender<WriteRequest>,
+    incoming: mpsc::Receiver<WireMessage>,
     task: Option<JoinHandle<io::Result<()>>>,
 }
 
@@ -81,13 +74,21 @@ impl ControlConnection {
     /// Wait for local queue capacity. Success means queued, with delivery and
     /// remote processing still pending. Cancelling a wait leaves queued writes intact.
     pub async fn send(&self, message: ControlMessage) -> io::Result<()> {
+        self.enqueue(WriteRequest {
+            message: message.into(),
+            written: None,
+        })
+        .await
+    }
+
+    async fn enqueue(&self, request: WriteRequest) -> io::Result<()> {
         let closed = || io::Error::new(io::ErrorKind::BrokenPipe, "control connection closed");
         let permit = tokio::select! {
             biased;
             _ = self.owner.0.connection.connection().closed() => return Err(closed()),
             permit = self.outgoing.reserve() => permit.map_err(|_| closed())?,
         };
-        permit.send(message);
+        permit.send(request);
         Ok(())
     }
 
@@ -95,6 +96,29 @@ impl ControlConnection {
     /// or None on normal closure. Subsequent calls return None. Cancelling a
     /// receive leaves the next message available.
     pub async fn recv(&mut self) -> io::Result<Option<ControlMessage>> {
+        match self.recv_wire().await? {
+            None => Ok(None),
+            Some(WireMessage::Ping { request_id }) => Ok(Some(ControlMessage::Ping { request_id })),
+            Some(WireMessage::Pong { request_id }) => Ok(Some(ControlMessage::Pong { request_id })),
+            Some(_) => {
+                self.owner
+                    .close(CONTROL_FAILED, b"unexpected control message");
+                // This error is terminal even if the supervisor queued more
+                // frames or already finished with a separate error.
+                self.incoming.close();
+                while self.incoming.try_recv().is_ok() {}
+                if let Some(task) = self.task.take() {
+                    task.abort();
+                }
+                Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "unexpected control message",
+                ))
+            }
+        }
+    }
+
+    async fn recv_wire(&mut self) -> io::Result<Option<WireMessage>> {
         if let Some(message) = self.incoming.recv().await {
             return Ok(Some(message));
         }
@@ -117,6 +141,71 @@ impl ControlConnection {
 
     pub fn trust(&self) -> PeerTrust {
         self.owner.0.trust()
+    }
+}
+
+/// A completed exchange of the local trust decision and the authenticated
+/// peer's reported decision about this device. Completion does not prove
+/// that the connection is still live or that group admission succeeded.
+pub struct TrustExchange {
+    control: ControlConnection,
+    remote: PeerTrust,
+}
+
+impl TrustExchange {
+    pub fn local_trust(&self) -> PeerTrust {
+        self.control.trust()
+    }
+
+    pub fn remote_trust(&self) -> PeerTrust {
+        self.remote
+    }
+
+    pub fn pairing_required(&self) -> bool {
+        self.local_trust() == PeerTrust::Unknown || self.remote == PeerTrust::Unknown
+    }
+}
+
+impl ControlConnection {
+    /// Consume the control session. Dropping this future or the result closes it.
+    pub async fn exchange_trust(self) -> io::Result<TrustExchange> {
+        self.exchange_trust_with_timeout(FRAME_TIMEOUT).await
+    }
+
+    async fn exchange_trust_with_timeout(mut self, timeout: Duration) -> io::Result<TrustExchange> {
+        let remote = tokio::time::timeout(timeout, async {
+            let (written, completion) = oneshot::channel();
+            self.enqueue(WriteRequest {
+                message: WireMessage::TrustStatus(self.trust()),
+                written: Some(written),
+            })
+            .await?;
+            let remote = match self.recv_wire().await? {
+                Some(WireMessage::TrustStatus(trust)) => trust,
+                Some(_) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "expected trust status",
+                    ));
+                }
+                None => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "missing trust status",
+                    ));
+                }
+            };
+            completion
+                .await
+                .map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe))?;
+            Ok(remote)
+        })
+        .await
+        .map_err(|error| io::Error::new(io::ErrorKind::TimedOut, error))??;
+        Ok(TrustExchange {
+            control: self,
+            remote,
+        })
     }
 }
 
@@ -193,7 +282,7 @@ fn termination(reason: quinn::ConnectionError) -> io::Result<()> {
 
 async fn reader(
     mut recv: impl tokio::io::AsyncRead + Unpin,
-    incoming: mpsc::Sender<ControlMessage>,
+    incoming: mpsc::Sender<WireMessage>,
 ) -> io::Result<()> {
     loop {
         let payload =
@@ -204,29 +293,34 @@ async fn reader(
                 })?;
         let wire = protocol::decode(&payload)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-        incoming
-            .try_send(wire.try_into()?)
-            .map_err(|error| match error {
-                mpsc::error::TrySendError::Full(_) => {
-                    io::Error::other("incoming control queue full")
-                }
-                mpsc::error::TrySendError::Closed(_) => io::Error::from(io::ErrorKind::BrokenPipe),
-            })?;
+        if matches!(wire, WireMessage::Hello { .. }) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "unexpected Hello after establishment",
+            ));
+        }
+        incoming.try_send(wire).map_err(|error| match error {
+            mpsc::error::TrySendError::Full(_) => io::Error::other("incoming control queue full"),
+            mpsc::error::TrySendError::Closed(_) => io::Error::from(io::ErrorKind::BrokenPipe),
+        })?;
     }
 }
 
 async fn writer(
     mut send: impl tokio::io::AsyncWrite + Unpin,
-    mut outgoing: mpsc::Receiver<ControlMessage>,
+    mut outgoing: mpsc::Receiver<WriteRequest>,
 ) -> io::Result<()> {
-    while let Some(message) = outgoing.recv().await {
-        let payload = protocol::encode(&message.into()).map_err(io::Error::other)?;
+    while let Some(WriteRequest { message, written }) = outgoing.recv().await {
+        let payload = protocol::encode(&message).map_err(io::Error::other)?;
         tokio::time::timeout(
             FRAME_TIMEOUT,
             framing::write_frame(&mut send, &payload, MAX_CONTROL_PAYLOAD),
         )
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "control frame write timed out"))??;
+        if let Some(written) = written {
+            let _ = written.send(());
+        }
     }
     Ok(())
 }
@@ -292,11 +386,25 @@ mod tests {
     const BLOCKED: Duration = Duration::from_millis(100);
 
     async fn peers(trust: (PeerTrust, PeerTrust)) -> (EvaluatedConnection, EvaluatedConnection) {
-        let (dir, storage, server, client, listener) = setup();
+        let fixture = setup();
+        evaluate_peers(trust, &fixture).await
+    }
+
+    async fn evaluate_peers(
+        trust: (PeerTrust, PeerTrust),
+        fixture: &(
+            tempfile::TempDir,
+            Storage,
+            Identity,
+            super::super::Endpoint,
+            super::super::Endpoint,
+        ),
+    ) -> (EvaluatedConnection, EvaluatedConnection) {
+        let (dir, storage, server, client, listener) = fixture;
         let other = Storage::open(dir.path().join("server")).unwrap();
-        let identity = Identity::load_or_create(&storage).unwrap();
+        let identity = Identity::load_or_create(storage).unwrap();
         if trust.0 == PeerTrust::Trusted {
-            TrustStore::open(&storage)
+            TrustStore::open(storage)
                 .unwrap()
                 .trust(server.public_key())
                 .unwrap();
@@ -307,8 +415,8 @@ mod tests {
                 .trust(identity.public_key())
                 .unwrap();
         }
-        let (out, incoming) = pair(&client, &listener).await;
-        let a = out.evaluate(&storage).await.unwrap();
+        let (out, incoming) = pair(client, listener).await;
+        let a = out.evaluate(storage).await.unwrap();
         let b = incoming.evaluate(&other).await.unwrap();
         assert_eq!(a.peer_key(), server.ed25519().unwrap().public.0);
         assert_eq!(b.peer_key(), identity.ed25519().unwrap().public.0);
@@ -332,6 +440,198 @@ mod tests {
             tokio::join!(a.establish_control(), exchange(b.connection.connection()));
         let (send, recv) = streams.unwrap();
         (local.unwrap(), send, recv, b)
+    }
+
+    #[tokio::test]
+    async fn trust_exchange_is_directional_and_preserves_stores() {
+        use PeerTrust::*;
+        timeout(LIMIT, async {
+            for (local, remote) in [
+                (Unknown, Unknown),
+                (Unknown, Trusted),
+                (Trusted, Unknown),
+                (Trusted, Trusted),
+            ] {
+                let fixture = setup();
+                let (a, b) = evaluate_peers((local, remote), &fixture).await;
+                let (a, b) = tokio::join!(a.establish_control(), b.establish_control());
+                let (a, b) = tokio::join!(a.unwrap().exchange_trust(), b.unwrap().exchange_trust());
+                let (a, b) = (a.unwrap(), b.unwrap());
+                assert_eq!((a.local_trust(), a.remote_trust()), (local, remote));
+                assert_eq!((b.local_trust(), b.remote_trust()), (remote, local));
+                let required = local == Unknown || remote == Unknown;
+                assert_eq!(a.pairing_required(), required);
+                assert_eq!(b.pairing_required(), required);
+                let other = Storage::open(fixture.0.path().join("server")).unwrap();
+                let identity = Identity::load_or_create(&fixture.1).unwrap();
+                for (storage, key, expected) in [
+                    (&fixture.1, fixture.2.public_key(), local),
+                    (&other, identity.public_key(), remote),
+                ] {
+                    let status = TrustStore::open(storage).unwrap().status(key).unwrap();
+                    assert_eq!(
+                        status,
+                        match expected {
+                            Trusted => crate::TrustStatus::Trusted,
+                            Unknown => crate::TrustStatus::Unknown,
+                        }
+                    );
+                }
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn trust_exchange_rejects_unexpected_and_malformed_frames() {
+        timeout(LIMIT, async {
+            for tag in [1, 2, 3, 4] {
+                let (local, mut send, _recv, remote) = raw_peer().await;
+                framing::write_frame(&mut send, &[0x92, tag, 0x91, 2], MAX_CONTROL_PAYLOAD)
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    local.exchange_trust().await.err().unwrap().kind(),
+                    io::ErrorKind::InvalidData
+                );
+                closed(remote.connection.connection()).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn trust_exchange_fails_on_peer_shutdown() {
+        timeout(LIMIT, async {
+            let (local, mut remote) = established().await;
+            let (result, ()) = tokio::join!(local.exchange_trust(), async {
+                assert_eq!(
+                    remote.recv_wire().await.unwrap(),
+                    Some(WireMessage::TrustStatus(PeerTrust::Trusted))
+                );
+                remote.close();
+            });
+            assert_eq!(result.err().unwrap().kind(), io::ErrorKind::UnexpectedEof);
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn trust_exchange_waits_for_local_frame_write() {
+        timeout(LIMIT, async {
+            let (a, b) = peers((PeerTrust::Unknown, PeerTrust::Unknown)).await;
+            let (send, mut sink) = tokio::io::duplex(1);
+            let (mut source, recv) = tokio::io::duplex(8);
+            let local = ControlConnection::start(ControlOwner(a), send, recv);
+            framing::write_frame(&mut source, &[0x92, 4, 0x91, 1], MAX_CONTROL_PAYLOAD)
+                .await
+                .unwrap();
+            let error = local
+                .exchange_trust_with_timeout(BLOCKED)
+                .await
+                .err()
+                .unwrap();
+            assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+            assert_eq!(
+                tokio::io::AsyncReadExt::read_u8(&mut sink).await.unwrap(),
+                0
+            );
+            closed(b.connection.connection()).await;
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn trust_exchange_timeout_closes_connection() {
+        timeout(LIMIT, async {
+            let (local, remote) = established().await;
+            assert_eq!(
+                local
+                    .exchange_trust_with_timeout(BLOCKED)
+                    .await
+                    .err()
+                    .unwrap()
+                    .kind(),
+                io::ErrorKind::TimedOut
+            );
+            closed(remote.owner.0.connection.connection()).await;
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn cancelling_trust_exchange_after_write_closes_connection() {
+        timeout(LIMIT, async {
+            let (local, _send, mut recv, remote) = raw_peer().await;
+            let mut pending = Box::pin(local.exchange_trust());
+            tokio::select! {
+                _ = &mut pending => panic!("premature exchange"),
+                frame = framing::read_frame(&mut recv,MAX_CONTROL_PAYLOAD) => {
+                    assert_eq!(frame.unwrap().unwrap(),[0x92,4,0x91,0]);
+                }
+            }
+            drop(pending);
+            closed(remote.connection.connection()).await;
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn diagnostic_receive_rejects_trust_status() {
+        timeout(LIMIT, async {
+            let (mut local, mut send, _recv, remote) = raw_peer().await;
+            framing::write_frame(&mut send, &[0x92, 4, 0x91, 1], MAX_CONTROL_PAYLOAD)
+                .await
+                .unwrap();
+            assert_eq!(
+                local.recv().await.unwrap_err().kind(),
+                io::ErrorKind::InvalidData
+            );
+            closed(remote.connection.connection()).await;
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn unexpected_trust_status_ends_diagnostic_receive() {
+        timeout(LIMIT, async {
+            for end_stream in [false, true] {
+                let (a, b) = peers((PeerTrust::Unknown, PeerTrust::Unknown)).await;
+                let (send, _sink) = tokio::io::duplex(1);
+                let (mut source, recv) = tokio::io::duplex(1);
+                let mut local = ControlConnection::start(ControlOwner(a), send, recv);
+                for tag in [4, 2, 3] {
+                    framing::write_frame(&mut source, &[0x92, tag, 0x91, 1], MAX_CONTROL_PAYLOAD)
+                        .await
+                        .unwrap();
+                }
+                // With one byte of capacity, writing two more bytes requires
+                // the reader to have queued all three complete frames.
+                source.write_all(&[0, 0]).await.unwrap();
+                assert_eq!(local.incoming.len(), 3);
+                if end_stream {
+                    drop(source);
+                    closed(b.connection.connection()).await;
+                }
+                assert_eq!(
+                    local.recv().await.unwrap_err().kind(),
+                    io::ErrorKind::InvalidData
+                );
+                closed(b.connection.connection()).await;
+                for _ in 0..4 {
+                    assert_eq!(local.recv().await.unwrap(), None);
+                }
+            }
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test]
@@ -787,7 +1087,7 @@ mod deadline_tests {
             .unwrap();
         assert_eq!(
             rx.recv().await.unwrap(),
-            ControlMessage::Ping { request_id: 1 }
+            WireMessage::Ping { request_id: 1 }
         );
         source.write_all(&[0]).await.unwrap();
         tokio::task::yield_now().await;
@@ -805,9 +1105,12 @@ mod deadline_tests {
     async fn partial_write_times_out() {
         let (send, _sink) = tokio::io::duplex(1);
         let (tx, rx) = mpsc::channel(1);
-        tx.send(ControlMessage::Ping { request_id: 1 })
-            .await
-            .unwrap();
+        tx.send(WriteRequest {
+            message: WireMessage::Ping { request_id: 1 },
+            written: None,
+        })
+        .await
+        .unwrap();
         assert_eq!(
             writer(send, rx).await.unwrap_err().kind(),
             io::ErrorKind::TimedOut
