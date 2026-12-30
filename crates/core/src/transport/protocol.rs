@@ -16,6 +16,7 @@ const TRUST_STATUS: u8 = 4;
 
 const COMMITMENT: u8 = 5;
 const REVEAL: u8 = 6;
+const PAIRING_AUTHORIZATION: u8 = 7;
 
 #[derive(PartialEq, Eq)]
 pub(crate) enum ControlMessage {
@@ -23,6 +24,7 @@ pub(crate) enum ControlMessage {
     Ping { request_id: u64 },
     Pong { request_id: u64 },
     TrustStatus(PeerTrust),
+    PairingAuthorization(bool),
     PairingCommitment([u8; 32]),
     PairingReveal(Zeroizing<[u8; 32]>),
 }
@@ -36,6 +38,7 @@ impl fmt::Debug for ControlMessage {
             Self::Ping { request_id } => f.debug_tuple("Ping").field(request_id).finish(),
             Self::Pong { request_id } => f.debug_tuple("Pong").field(request_id).finish(),
             Self::TrustStatus(status) => f.debug_tuple("TrustStatus").field(status).finish(),
+            Self::PairingAuthorization(_) => f.write_str("PairingAuthorization"),
             Self::PairingCommitment(_) => f.write_str("PairingCommitment"),
             Self::PairingReveal(_) => f.write_str("PairingReveal"),
         }
@@ -76,6 +79,9 @@ pub(crate) fn encode(message: &ControlMessage) -> Result<Vec<u8>, ProtocolError>
         ControlMessage::Hello { protocol_version } => (HELLO, (u64::from(*protocol_version),)),
         ControlMessage::Ping { request_id } => (PING, (*request_id,)),
         ControlMessage::Pong { request_id } => (PONG, (*request_id,)),
+        ControlMessage::PairingAuthorization(value) => {
+            (PAIRING_AUTHORIZATION, (u64::from(*value),))
+        }
         ControlMessage::PairingCommitment(bytes) => return Ok(binary_payload(COMMITMENT, bytes)),
         ControlMessage::PairingReveal(bytes) => return Ok(binary_payload(REVEAL, bytes)),
         ControlMessage::TrustStatus(trust) => (
@@ -150,6 +156,10 @@ impl<'de> Deserialize<'de> for ControlMessage {
                     }),
                     PING => Ok(ControlMessage::Ping { request_id: value }),
                     PONG => Ok(ControlMessage::Pong { request_id: value }),
+                    PAIRING_AUTHORIZATION => match value {
+                        0 | 1 => Ok(ControlMessage::PairingAuthorization(value == 1)),
+                        _ => Err(Error::custom("invalid authorization")),
+                    },
                     TRUST_STATUS => match value {
                         0 => Ok(ControlMessage::TrustStatus(PeerTrust::Unknown)),
                         1 => Ok(ControlMessage::TrustStatus(PeerTrust::Trusted)),
@@ -426,5 +436,26 @@ fn pairing_binary_wire_format() {
             ]);
             assert!(decode(&bad).is_err());
         }
+    }
+}
+
+#[test]
+fn authorization_wire_format() {
+    for decision in [false, true] {
+        let bytes = [0x92, 7, 0x91, u8::from(decision)];
+        let message = ControlMessage::PairingAuthorization(decision);
+        assert_eq!(encode(&message).unwrap(), bytes);
+        assert_eq!(decode(&bytes).unwrap(), message);
+    }
+    for body in [
+        &[0x91, 2][..],
+        &[0x91, 0xc3],
+        &[0x90],
+        &[0x92, 1, 0],
+        &[0x91, 1, 0],
+        &[1],
+        &[0x91, 0xff],
+    ] {
+        assert!(decode(&[&[0x92, 7][..], body].concat()).is_err());
     }
 }
