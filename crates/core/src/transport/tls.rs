@@ -84,7 +84,7 @@ mod tests {
     }
 }
 
-use ed25519::pkcs8::EncodePublicKey;
+use ed25519::pkcs8::{DecodePublicKey, EncodePublicKey};
 use rustls::{
     DigitallySignedStruct, DistinguishedName, Error, SignatureScheme,
     client::danger::HandshakeSignatureValid,
@@ -102,14 +102,28 @@ use rustls::{
 use std::io;
 
 #[derive(Debug)]
-struct Pin {
-    spki: Vec<u8>,
+pub(super) struct PeerVerifier {
+    local: [u8; 32],
+    expected: Option<[u8; 32]>,
     provider: Arc<CryptoProvider>,
 }
 
-impl Pin {
+pub(super) fn peer_key(der: &[u8]) -> Option<[u8; 32]> {
+    let key = PublicKeyBytes::from_public_key_der(der).ok()?;
+    if key.to_public_key_der().ok()?.as_bytes() != der {
+        return None;
+    }
+    Some(key.0)
+}
+
+impl PeerVerifier {
     fn check(&self, key: &CertificateDer<'_>, chain: &[CertificateDer<'_>]) -> Result<(), Error> {
-        if !chain.is_empty() || key.as_ref() != self.spki {
+        let remote =
+            peer_key(key.as_ref()).ok_or_else(|| Error::General("invalid peer SPKI".into()))?;
+        if !chain.is_empty()
+            || remote == self.local
+            || self.expected.is_some_and(|expected| expected != remote)
+        {
             return Err(Error::General("unexpected peer SPKI".into()));
         }
         Ok(())
@@ -152,7 +166,7 @@ macro_rules! signature_checks {
     };
 }
 
-impl ServerCertVerifier for Pin {
+impl ServerCertVerifier for PeerVerifier {
     signature_checks!();
     fn verify_server_cert(
         &self,
@@ -167,7 +181,7 @@ impl ServerCertVerifier for Pin {
     }
 }
 
-impl ClientCertVerifier for Pin {
+impl ClientCertVerifier for PeerVerifier {
     signature_checks!();
     fn offer_client_auth(&self) -> bool {
         true
@@ -197,26 +211,20 @@ fn ring_provider() -> Arc<CryptoProvider> {
     Arc::new(provider)
 }
 
+pub(super) fn verifier(local: [u8; 32], expected: Option<[u8; 32]>) -> Arc<PeerVerifier> {
+    Arc::new(PeerVerifier {
+        local,
+        expected,
+        provider: ring_provider(),
+    })
+}
+
 pub(super) fn configs(
     identity: &Identity,
-    peer: [u8; 32],
 ) -> io::Result<(rustls::ClientConfig, rustls::ServerConfig)> {
     let key = raw_public_key(identity).map_err(io::Error::other)?;
     let provider = ring_provider();
-    let pin = Arc::new(Pin {
-        spki: PublicKeyBytes(peer)
-            .to_public_key_der()
-            .map_err(io::Error::other)?
-            .as_bytes()
-            .to_vec(),
-        provider: provider.clone(),
-    });
-    if key.cert[0].as_ref() == pin.spki {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "local identity cannot be pinned",
-        ));
-    }
+    let pin = verifier(identity.ed25519().map_err(io::Error::other)?.public.0, None);
     let versions = &[&rustls::version::TLS13];
     let mut client = rustls::ClientConfig::builder_with_provider(provider.clone())
         .with_protocol_versions(versions)
@@ -250,8 +258,9 @@ fn rejects_invalid_signature_and_spki() {
     let identity = Identity::load_or_create(&storage).unwrap();
     let tls = raw_public_key(&identity).unwrap();
     let key = &tls.cert[0];
-    let pin = Pin {
-        spki: key.as_ref().to_vec(),
+    let pin = PeerVerifier {
+        local: [0; 32],
+        expected: None,
         provider: ring_provider(),
     };
     let signer = tls.key.choose_scheme(&[SignatureScheme::ED25519]).unwrap();
@@ -267,6 +276,34 @@ fn rejects_invalid_signature_and_spki() {
         ClientCertVerifier::verify_tls13_signature(&pin, b"tampered", key, &signature).is_err()
     );
     assert!(pin.check(&CertificateDer::from(vec![0]), &[]).is_err());
+    assert!(pin.check(key, &[]).is_ok());
+    assert!(
+        verifier(identity.ed25519().unwrap().public.0, None)
+            .check(key, &[])
+            .is_err()
+    );
+    assert!(
+        ClientCertVerifier::verify_client_cert(
+            verifier(identity.ed25519().unwrap().public.0, None).as_ref(),
+            key,
+            &[],
+            UnixTime::now()
+        )
+        .is_err()
+    );
+    let mut parameters = key.as_ref().to_vec();
+    parameters[1] += 2;
+    parameters[3] += 2;
+    parameters.splice(9..9, [5, 0]);
+    assert!(pin.check(&parameters.into(), &[]).is_err());
+    for index in [1, 8, 10, 11] {
+        let mut der = key.as_ref().to_vec();
+        der[index] ^= 1;
+        assert!(pin.check(&der.into(), &[]).is_err());
+    }
+    let mut der = key.as_ref().to_vec();
+    der.push(0);
+    assert!(pin.check(&der.into(), &[]).is_err());
     assert!(pin.check(key, std::slice::from_ref(key)).is_err());
 }
 
@@ -276,7 +313,7 @@ fn disables_resumption_and_early_data() {
     let dir = tempfile::tempdir().unwrap();
     let storage = crate::Storage::open(dir.path().join("data")).unwrap();
     let identity = Identity::load_or_create(&storage).unwrap();
-    let (client, server) = configs(&identity, [1; 32]).unwrap();
+    let (client, server) = configs(&identity).unwrap();
     assert!(!client.enable_early_data);
     assert_eq!(server.max_early_data_size, 0);
     assert_eq!(server.send_tls13_tickets, 0);
