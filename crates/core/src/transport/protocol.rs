@@ -18,6 +18,13 @@ const COMMITMENT: u8 = 5;
 const REVEAL: u8 = 6;
 const PAIRING_AUTHORIZATION: u8 = 7;
 const PAIRING_CONFIRMATION: u8 = 8;
+const PAIRING_PERSISTENCE: u8 = 9;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PersistenceResult {
+    Failure = 0,
+    Success = 1,
+}
 
 #[derive(PartialEq, Eq)]
 pub(crate) enum ControlMessage {
@@ -27,6 +34,7 @@ pub(crate) enum ControlMessage {
     TrustStatus(PeerTrust),
     PairingAuthorization(bool),
     PairingConfirmation(bool),
+    PairingPersistence(PersistenceResult),
     PairingCommitment([u8; 32]),
     PairingReveal(Zeroizing<[u8; 32]>),
 }
@@ -41,6 +49,7 @@ impl fmt::Debug for ControlMessage {
             Self::Pong { request_id } => f.debug_tuple("Pong").field(request_id).finish(),
             Self::TrustStatus(status) => f.debug_tuple("TrustStatus").field(status).finish(),
             Self::PairingAuthorization(_) => f.write_str("PairingAuthorization"),
+            Self::PairingPersistence(_) => f.write_str("PairingPersistence"),
             Self::PairingConfirmation(_) => f.write_str("PairingConfirmation"),
             Self::PairingCommitment(_) => f.write_str("PairingCommitment"),
             Self::PairingReveal(_) => f.write_str("PairingReveal"),
@@ -85,6 +94,7 @@ pub(crate) fn encode(message: &ControlMessage) -> Result<Vec<u8>, ProtocolError>
         ControlMessage::PairingAuthorization(value) => {
             (PAIRING_AUTHORIZATION, (u64::from(*value),))
         }
+        ControlMessage::PairingPersistence(value) => (PAIRING_PERSISTENCE, (*value as u64,)),
         ControlMessage::PairingConfirmation(value) => (PAIRING_CONFIRMATION, (u64::from(*value),)),
         ControlMessage::PairingCommitment(bytes) => return Ok(binary_payload(COMMITMENT, bytes)),
         ControlMessage::PairingReveal(bytes) => return Ok(binary_payload(REVEAL, bytes)),
@@ -163,6 +173,15 @@ impl<'de> Deserialize<'de> for ControlMessage {
                     PAIRING_AUTHORIZATION => match value {
                         0 | 1 => Ok(ControlMessage::PairingAuthorization(value == 1)),
                         _ => Err(Error::custom("invalid authorization")),
+                    },
+                    PAIRING_PERSISTENCE => match value {
+                        0 => Ok(ControlMessage::PairingPersistence(
+                            PersistenceResult::Failure,
+                        )),
+                        1 => Ok(ControlMessage::PairingPersistence(
+                            PersistenceResult::Success,
+                        )),
+                        _ => Err(Error::custom("invalid persistence result")),
                     },
                     PAIRING_CONFIRMATION => match value {
                         0 | 1 => Ok(ControlMessage::PairingConfirmation(value == 1)),
@@ -486,5 +505,31 @@ fn confirmation_wire_format() {
         &[0x91, 0xff],
     ] {
         assert!(decode(&[&[0x92, 8][..], body].concat()).is_err());
+    }
+}
+
+#[test]
+fn persistence_wire_format() {
+    for (value, result) in [
+        (0, PersistenceResult::Failure),
+        (1, PersistenceResult::Success),
+    ] {
+        let bytes = [0x92, 9, 0x91, value];
+        let message = ControlMessage::PairingPersistence(result);
+        assert_eq!(encode(&message).unwrap(), bytes);
+        assert_eq!(decode(&bytes).unwrap(), message);
+    }
+    for body in [
+        &[0x91, 2][..],
+        &[0x91, 0xc3],
+        &[0x90],
+        &[0x92, 1, 0],
+        &[0x91, 1, 0],
+        &[1],
+        &[0x91, 0xff],
+        &[0x91],
+        &[0x91, 0xc0],
+    ] {
+        assert!(decode(&[&[0x92, 9][..], body].concat()).is_err());
     }
 }

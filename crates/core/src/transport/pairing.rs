@@ -50,7 +50,7 @@ impl PairingCoordinator {
             PairingSlot::CoolingDown(until) if Instant::now() < until => "pairing cooldown active",
             _ => {
                 *slot = PairingSlot::Occupied;
-                return Ok(PairingPermit(self.clone()));
+                return Ok(PairingPermit(Some(self.clone())));
             }
         };
         Err(io::Error::new(io::ErrorKind::WouldBlock, reason))
@@ -68,18 +68,40 @@ impl PairingCoordinator {
 }
 
 // A live unfinished permit exclusively owns an Occupied slot.
-pub(super) struct PairingPermit(PairingCoordinator);
+pub(super) struct PairingPermit(Option<PairingCoordinator>);
+
+impl PairingPermit {
+    pub(super) fn complete(mut self) -> io::Result<()> {
+        // Disarm Drop before publishing availability to another attempt.
+        let coordinator = self
+            .0
+            .take()
+            .ok_or_else(|| io::Error::other("missing coordinator"))?;
+        let mut slot = coordinator
+            .slot
+            .lock()
+            .map_err(|_| io::Error::other("pairing coordinator poisoned"))?;
+        if !matches!(*slot, PairingSlot::Occupied) {
+            *slot = PairingSlot::Failed;
+            return Err(io::Error::other("inconsistent pairing slot"));
+        }
+        *slot = PairingSlot::Available;
+        Ok(())
+    }
+}
 
 #[cfg(test)]
 impl PairingPermit {
     pub(super) fn coordinator(&self) -> PairingCoordinator {
-        self.0.clone()
+        self.0.as_ref().unwrap().clone()
     }
 }
 
 impl Drop for PairingPermit {
     fn drop(&mut self) {
-        if let Ok(mut slot) = self.0.slot.lock() {
+        if let Some(coordinator) = &self.0
+            && let Ok(mut slot) = coordinator.slot.lock()
+        {
             // Poisoned locks remain unusable. An inconsistent slot or an
             // unrepresentable deadline must also fail closed.
             *slot = match *slot {
@@ -147,6 +169,29 @@ mod tests {
             coordinator.acquire().err().unwrap().kind(),
             io::ErrorKind::Other
         );
+    }
+
+    #[test]
+    fn coordinator_completion_fails_closed() {
+        for poison in [false, true] {
+            let coordinator = PairingCoordinator::new();
+            let permit = coordinator.acquire().unwrap();
+            if poison {
+                let shared = coordinator.clone();
+                let _ = std::thread::spawn(move || {
+                    let _slot = shared.slot.lock().unwrap();
+                    panic!("poison coordinator mutex");
+                })
+                .join();
+            } else {
+                *coordinator.slot.lock().unwrap() = PairingSlot::Available;
+            }
+            assert!(permit.complete().is_err());
+            assert_eq!(
+                coordinator.acquire().err().unwrap().kind(),
+                io::ErrorKind::Other
+            );
+        }
     }
 
     #[test]

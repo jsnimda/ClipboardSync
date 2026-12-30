@@ -1,6 +1,9 @@
 use super::{
     EvaluatedConnection, PeerTrust, framing,
-    protocol::{self, ControlMessage as WireMessage, MAX_CONTROL_PAYLOAD, PROTOCOL_VERSION},
+    protocol::{
+        self, ControlMessage as WireMessage, MAX_CONTROL_PAYLOAD, PROTOCOL_VERSION,
+        PersistenceResult,
+    },
 };
 use super::{PairingCoordinator, pairing::PairingPermit};
 use std::{io, time::Duration};
@@ -47,6 +50,8 @@ pub struct ControlConnection {
     outgoing: mpsc::Sender<WriteRequest>,
     incoming: mpsc::Receiver<WireMessage>,
     task: Option<JoinHandle<io::Result<()>>>,
+    // Only confirmation can defer a persistence result. Preserve FIFO order.
+    pending: Option<PersistenceResult>,
 }
 
 impl Drop for ControlConnection {
@@ -124,6 +129,9 @@ impl ControlConnection {
     }
 
     async fn recv_wire(&mut self) -> io::Result<Option<WireMessage>> {
+        if let Some(message) = self.pending.take() {
+            return Ok(Some(WireMessage::PairingPersistence(message)));
+        }
         if let Some(message) = self.incoming.recv().await {
             return Ok(Some(message));
         }
@@ -252,13 +260,12 @@ pub struct ConfirmedPairing {
     _permit: PairingPermit,
 }
 
-/// Local trust was persisted for the authenticated peer. The private control
-/// session retains the validated storage and original permit. Remote persistence
-/// claims, mutual completion and group admission require separate decisions.
-/// Dropping this state closes the connection and starts failure cooldown.
-pub struct LocallyPersistedPairing {
+/// Local persistence, mutual result exchange and point-in-time local validation
+/// succeeded. The peer's claim gives no guarantee of durability, remote final
+/// validation or completion. The connection can close at any time. Group
+/// admission requires separate authorization and validation of later traffic.
+pub struct PairedConnection {
     _control: ControlConnection,
-    _permit: PairingPermit,
 }
 
 // The caller and blocking worker each hold an Arc to this single permit and
@@ -282,83 +289,229 @@ impl Drop for PersistenceGuard {
     }
 }
 
-/// Bounds the asynchronous wait only. A blocked filesystem operation can
-/// occupy the coordinator indefinitely.
 const PERSISTENCE_TIMEOUT: Duration = Duration::from_secs(10);
+const PAIRING_COMPLETION_TIMEOUT: Duration = Duration::from_secs(20);
+
+async fn queue_write(
+    outgoing: &mpsc::Sender<WriteRequest>,
+    message: WireMessage,
+) -> io::Result<oneshot::Receiver<()>> {
+    let (written, completion) = oneshot::channel();
+    outgoing
+        .send(WriteRequest {
+            message,
+            written: Some(written),
+        })
+        .await
+        .map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe))?;
+    Ok(completion)
+}
+
+async fn wait_written(completion: &mut Option<oneshot::Receiver<()>>) -> io::Result<()> {
+    let receiver = completion
+        .as_mut()
+        .ok_or_else(|| io::Error::other("missing write completion"))?;
+    receiver
+        .await
+        .map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe))
+}
+
+async fn write_result(
+    outgoing: &mpsc::Sender<WriteRequest>,
+    message: WireMessage,
+) -> io::Result<()> {
+    queue_write(outgoing, message)
+        .await?
+        .await
+        .map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe))
+}
+
+fn check_boundary(connection: &quinn::Connection, deadline: Instant) -> io::Result<()> {
+    if let Some(reason) = connection.close_reason() {
+        return Err(reason.into());
+    }
+    if Instant::now() >= deadline {
+        return Err(io::ErrorKind::TimedOut.into());
+    }
+    Ok(())
+}
 
 impl ConfirmedPairing {
-    /// Revalidate the authenticated local identity and trust the authenticated
-    /// remote key under the store's mutation lock. Revocation takes precedence.
-    /// Validation is point-in-time: concurrent filesystem replacement, identity
-    /// changes or subsequent revocation can invalidate the result.
-    ///
-    /// Cancellation, disconnect and timeout close the session but cannot stop
-    /// running filesystem work. Even an error can leave an uncertain durable
-    /// outcome. There is no rollback or automatic retry. Asymmetric trust
-    /// requires a new manual connection and full pairing attempt. Existing
-    /// trusted entries make that operation idempotent.
-    pub async fn persist_local_trust(self) -> io::Result<LocallyPersistedPairing> {
+    /// Persist trust and exchange results. Deadlines bound asynchronous waits,
+    /// including scheduling, but cannot stop a running filesystem operation.
+    /// Even errors can leave uncertain durable outcomes. Successful writes are
+    /// retained without rollback or automatic retry. Asymmetric trust requires
+    /// a new manual pairing attempt. Existing trust is idempotent.
+    pub async fn persist_trust(self) -> io::Result<PairedConnection> {
+        let started = Instant::now();
+        let (persist, validate) = self.workers();
+        self.coordinate(
+            started + PERSISTENCE_TIMEOUT,
+            started + PAIRING_COMPLETION_TIMEOUT,
+            persist,
+            validate,
+        )
+        .await
+    }
+
+    fn workers(
+        &self,
+    ) -> (
+        impl FnOnce() -> io::Result<()> + Send + 'static,
+        impl FnOnce() -> io::Result<()> + Send + 'static,
+    ) {
         let evaluated = &self._control.owner.0;
         let storage = evaluated.storage.clone();
         let local = evaluated.connection.local;
         let peer = evaluated.connection.peer_public_key();
-        self.persist(PERSISTENCE_TIMEOUT, move || {
-            crate::Identity::validate_existing(&storage, local)?;
-            crate::TrustStore::open(&storage)
-                .and_then(|mut store| store.trust(&peer))
-                .map(|_| ())
-                .map_err(io::Error::other)
-        })
-        .await
+        let validation_storage = storage.clone();
+        let validation_peer = peer.clone();
+        (
+            move || {
+                crate::Identity::validate_existing(&storage, local)?;
+                crate::TrustStore::open(&storage)
+                    .and_then(|mut store| store.trust(&peer))
+                    .map(|_| ())
+                    .map_err(io::Error::other)
+            },
+            move || {
+                crate::Identity::validate_existing(&validation_storage, local)?;
+                let store =
+                    crate::TrustStore::open(&validation_storage).map_err(io::Error::other)?;
+                if store.status(&validation_peer).map_err(io::Error::other)?
+                    != crate::TrustStatus::Trusted
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "peer no longer trusted",
+                    ));
+                }
+                Ok(())
+            },
+        )
     }
 
-    async fn persist(
+    async fn coordinate(
         self,
-        wait_limit: Duration,
+        local_deadline: Instant,
+        deadline: Instant,
         operation: impl FnOnce() -> io::Result<()> + Send + 'static,
-    ) -> io::Result<LocallyPersistedPairing> {
+        validate: impl FnOnce() -> io::Result<()> + Send + 'static,
+    ) -> io::Result<PairedConnection> {
         let Self {
-            _control: control,
+            _control: mut control,
             _permit: permit,
         } = self;
         let guard = std::sync::Arc::new(PersistenceGuard {
             connection: control.owner.0.connection.connection().clone(),
             permit: Some(permit),
         });
-        let deadline = Instant::now() + wait_limit;
         let worker = guard.clone();
-        let task = tokio::task::spawn_blocking(move || {
+        let mut task = tokio::task::spawn_blocking(move || {
             let result = operation();
             drop(worker);
             result
         });
+        let connection = &guard.connection;
+        let mut persisted = false;
+        let mut written = false;
+        let mut remote = false;
+        let outgoing = control.outgoing.clone();
+        let mut queued = None;
+        let write = queue_write(
+            &outgoing,
+            WireMessage::PairingPersistence(PersistenceResult::Success),
+        );
+        tokio::pin!(write);
+        let overall = tokio::time::sleep_until(deadline);
+        tokio::pin!(overall);
+        let local = tokio::time::sleep_until(local_deadline);
+        tokio::pin!(local);
+        while !(written && remote) {
+            tokio::select! {
+                biased;
+                reason = connection.closed() => return Err(reason.into()),
+                _ = &mut overall => return Err(io::ErrorKind::TimedOut.into()),
+                _ = &mut local, if !persisted => return Err(io::ErrorKind::TimedOut.into()),
+                result = &mut task, if !persisted => {
+                    check_boundary(connection, local_deadline.min(deadline))?;
+                    if let Err(error) = result.map_err(io::Error::other).and_then(|result| result) {
+                        // Keep the guard armed through reporting. A failed or
+                        // stalled write preserves the original storage error.
+                        // The local failure is terminal. Bound the write rather
+                        // than consuming peer traffic or waiting for a reply.
+                        let until = deadline.min(Instant::now() + REJECTION_TIMEOUT);
+                        let failure = write_result(&control.outgoing, WireMessage::PairingPersistence(PersistenceResult::Failure));
+                        tokio::select! {
+                            biased;
+                            _ = connection.closed() => {},
+                            _ = tokio::time::sleep_until(until) => {},
+                            _ = failure => {},
+                        }
+                        return Err(error);
+                    }
+                    persisted = true;
+                }
+                result = &mut write, if persisted && queued.is_none() => {
+                    queued = Some(result?);
+                }
+                result = wait_written(&mut queued), if queued.is_some() && !written => {
+                    result?;
+                    written = true;
+                }
+                message = async {
+                    match control.pending.take() {
+                        Some(result) => Some(WireMessage::PairingPersistence(result)),
+                        None => control.incoming.recv().await,
+                    }
+                } => {
+                    match message {
+                        Some(WireMessage::PairingPersistence(PersistenceResult::Success)) if !remote => remote = true,
+                        Some(WireMessage::PairingPersistence(PersistenceResult::Failure)) if !remote =>
+                            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "peer persistence failed")),
+                        Some(WireMessage::PairingPersistence(_)) =>
+                            return Err(io::Error::new(io::ErrorKind::InvalidData, "duplicate persistence result")),
+                        None => return Err(io::ErrorKind::UnexpectedEof.into()),
+                        _ => return Err(io::Error::new(io::ErrorKind::InvalidData, "unexpected persistence message")),
+                    }
+                }
+            }
+        }
+        check_boundary(connection, deadline)?;
+        // Read-only, point-in-time validation. Subsequent replacement or
+        // revocation can invalidate it. Detached reads need no permit and
+        // cannot complete pairing without this caller.
+        // No admission frames exist yet. When defined, explicitly recognize
+        // them and preserve their order for the next stage. Check one receive
+        // before accepting validation, without draining the queue. Later
+        // arrivals belong to the next stage's validation.
+        let validation = tokio::task::spawn_blocking(validate);
         tokio::select! {
             biased;
-            reason = guard.connection.closed() => return Err(reason.into()),
-            _ = tokio::time::sleep_until(deadline) => return Err(io::Error::new(io::ErrorKind::TimedOut, "local trust persistence timed out")),
-            result = task => result.map_err(io::Error::other)??,
+            reason = connection.closed() => return Err(reason.into()),
+            _ = &mut overall => return Err(io::ErrorKind::TimedOut.into()),
+            message = control.incoming.recv() => {
+                return Err(match message {
+                    None => io::ErrorKind::UnexpectedEof.into(),
+                    Some(WireMessage::PairingPersistence(_)) =>
+                        io::Error::new(io::ErrorKind::InvalidData, "duplicate persistence result"),
+                    Some(_) => io::Error::new(io::ErrorKind::InvalidData, "unexpected message during final validation"),
+                });
+            }
+            result = validation => result.map_err(io::Error::other)??,
         }
         let mut guard = std::sync::Arc::try_unwrap(guard)
             .map_err(|_| io::Error::other("persistence worker still active"))?;
-        // Readiness can change between polling the first two branches and
-        // observing worker completion. Preserve their priority at handoff.
-        if let Some(reason) = guard.connection.close_reason() {
-            return Err(reason.into());
-        }
-        if Instant::now() >= deadline {
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "local trust persistence timed out",
-            ));
-        }
+        check_boundary(&guard.connection, deadline)?;
         let permit = guard
             .permit
             .take()
             .ok_or_else(|| io::Error::other("missing persistence permit"))?;
-        Ok(LocallyPersistedPairing {
-            _control: control,
-            _permit: permit,
-        })
+        if let Err(error) = permit.complete() {
+            control.owner.close(CONTROL_FAILED, b"control closed");
+            return Err(error);
+        }
+        Ok(PairedConnection { _control: control })
     }
 }
 
@@ -543,34 +696,19 @@ impl ControlConnection {
         let write = async {
             let decision = decision.await;
             let approved = decision.is_ok();
-            let send = async {
-                let (written, completion) = oneshot::channel();
-                outgoing
-                    .send(WriteRequest {
-                        message: match stage {
-                            DecisionStage::Authorization => {
-                                WireMessage::PairingAuthorization(approved)
-                            }
-                            DecisionStage::Confirmation => {
-                                WireMessage::PairingConfirmation(approved)
-                            }
-                        },
-                        written: Some(written),
-                    })
-                    .await
-                    .map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe))?;
-                completion
-                    .await
-                    .map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe))
+            let message = match stage {
+                DecisionStage::Authorization => WireMessage::PairingAuthorization(approved),
+                DecisionStage::Confirmation => WireMessage::PairingConfirmation(approved),
             };
-            if approved {
-                return send.await;
-            }
-            tokio::time::timeout(REJECTION_TIMEOUT, send)
+            let Err(rejection) = decision else {
+                return queue_write(outgoing, message).await;
+            };
+            tokio::time::timeout(REJECTION_TIMEOUT, write_result(outgoing, message))
                 .await
                 .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))??;
-            decision
+            Err(rejection)
         };
+        let mut queued = None;
         tokio::pin!(write);
         let mut local = false;
         let mut remote = false;
@@ -582,14 +720,23 @@ impl ControlConnection {
                 _ = &mut deadline => return Err(io::Error::from(io::ErrorKind::TimedOut)),
                 // The peer can advance as soon as it receives our approval.
                 // Observe a completed write before reading its next frame.
-                result = &mut write, if !local => {
+                result = &mut write, if queued.is_none() => {
+                    queued = Some(result?);
+                }
+                result = wait_written(&mut queued), if queued.is_some() && !local => {
                     result?;
                     local = true;
                 }
-                message = control.incoming.recv() => {
+                message = control.incoming.recv(), if control.pending.is_none() => {
                     let approved = match (stage, message) {
                         (DecisionStage::Authorization, Some(WireMessage::PairingAuthorization(value))) |
                         (DecisionStage::Confirmation, Some(WireMessage::PairingConfirmation(value))) => value,
+                        (DecisionStage::Confirmation, Some(WireMessage::PairingPersistence(result))) if remote && queued.is_some() => {
+                            // The peer may have received our approval before
+                            // the writer's completion notification reaches us.
+                            control.pending = Some(result);
+                            continue;
+                        }
                         (_,None) => return Err(io::ErrorKind::UnexpectedEof.into()),
                         _ => return Err(io::Error::new(io::ErrorKind::InvalidData,match stage {
                             DecisionStage::Authorization => "unexpected authorization message",
@@ -816,6 +963,7 @@ impl ControlConnection {
             outgoing,
             incoming,
             task: Some(task),
+            pending: None,
         }
     }
 }
@@ -949,6 +1097,24 @@ mod tests {
         transport::endpoint::authorization_tests::{pair, setup},
     };
     use tokio::{io::AsyncWriteExt, time::timeout};
+
+    impl ConfirmedPairing {
+        async fn persist(
+            self,
+            wait_limit: Duration,
+            operation: impl FnOnce() -> io::Result<()> + Send + 'static,
+        ) -> io::Result<PairedConnection> {
+            let started = Instant::now();
+            let (_, validate) = self.workers();
+            self.coordinate(
+                started + wait_limit,
+                started + PAIRING_COMPLETION_TIMEOUT,
+                operation,
+                validate,
+            )
+            .await
+        }
+    }
 
     const LIMIT: Duration = Duration::from_secs(5);
     const BLOCKED: Duration = Duration::from_millis(100);
@@ -1223,18 +1389,33 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn persistence_local_only_and_idempotent() {
-        let fixture = setup();
-        let local = Identity::load_or_create(&fixture.1).unwrap();
-        let remote = Storage::open(fixture.0.path().join("server")).unwrap();
-        for _ in 0..2 {
+    async fn persistence_mutual_and_idempotent() {
+        for trusted in [false, true] {
+            let fixture = setup();
+            let local = Identity::load_or_create(&fixture.1).unwrap();
+            let remote = Storage::open(fixture.0.path().join("server")).unwrap();
             let (a, b) = timeout(LIMIT, persistence_pair(&fixture)).await.unwrap();
+            if trusted {
+                TrustStore::open(&fixture.1)
+                    .unwrap()
+                    .trust(fixture.2.public_key())
+                    .unwrap();
+                TrustStore::open(&remote)
+                    .unwrap()
+                    .trust(local.public_key())
+                    .unwrap();
+            }
             let coordinator = a._permit.coordinator();
-            b._control
+            let other = b._permit.coordinator();
+            let (persisted, peer) = tokio::join!(a.persist_trust(), b.persist_trust());
+            let mut persisted = persisted.unwrap();
+            let peer = peer.unwrap();
+            let next = coordinator.acquire().unwrap();
+            let other_next = other.acquire().unwrap();
+            peer._control
                 .send(ControlMessage::Ping { request_id: 7 })
                 .await
                 .unwrap();
-            let mut persisted = a.persist_local_trust().await.unwrap();
             assert!(matches!(
                 timeout(LIMIT, persisted._control.incoming.recv())
                     .await
@@ -1256,14 +1437,42 @@ mod tests {
                     .unwrap()
                     .status(local.public_key())
                     .unwrap(),
-                crate::TrustStatus::Unknown
+                crate::TrustStatus::Trusted
             );
             drop(persisted);
-            assert!(coordinator.cooling_down());
-            timeout(LIMIT, closed(b._control.owner.0.connection.connection()))
+            assert!(coordinator.occupied());
+            assert!(other.occupied());
+            drop((next, other_next));
+            timeout(LIMIT, closed(peer._control.owner.0.connection.connection()))
                 .await
                 .unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn persistence_either_endpoint_can_finish_first() {
+        timeout(LIMIT, async {
+            for server_first in [false, true] {
+                let fixture = setup();
+                let (a, b) = persistence_pair(&fixture).await;
+                let (first, mut second) = if server_first { (b, a) } else { (a, b) };
+                let coordinator = first._permit.coordinator();
+                let task = tokio::spawn(first.persist_trust());
+                let result = second._control.recv_wire().await.unwrap();
+                assert_eq!(
+                    result,
+                    Some(WireMessage::PairingPersistence(PersistenceResult::Success))
+                );
+                assert!(coordinator.occupied());
+                second._control.pending = Some(PersistenceResult::Success);
+                let paired = second.persist_trust().await.unwrap();
+                let other = task.await.unwrap().unwrap();
+                assert!(coordinator.acquire().is_ok());
+                drop((paired, other));
+            }
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test]
@@ -1290,7 +1499,12 @@ mod tests {
                     .unwrap();
                 }
             }
-            let error = a.persist_local_trust().await.err().unwrap();
+            let mut b = b;
+            let error = a.persist_trust().await.err().unwrap();
+            assert_eq!(
+                b._control.recv_wire().await.unwrap(),
+                Some(WireMessage::PairingPersistence(PersistenceResult::Failure))
+            );
             assert!(coordinator.cooling_down());
             timeout(LIMIT, closed(b._control.owner.0.connection.connection()))
                 .await
@@ -1319,6 +1533,415 @@ mod tests {
                 );
             }
         }
+    }
+
+    async fn send_persistence(peer: &ConfirmedPairing, result: PersistenceResult) {
+        write_result(
+            &peer._control.outgoing,
+            WireMessage::PairingPersistence(result),
+        )
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn persistence_remote_failure_holds_mutation_permit() {
+        timeout(LIMIT, async {
+            let fixture = setup();
+            let (a, b) = persistence_pair(&fixture).await;
+            let coordinator = a._permit.coordinator();
+            let (persist, _) = a.workers();
+            let (started, ready) = oneshot::channel();
+            let (release, wait) = oneshot::channel();
+            let task = tokio::spawn(a.persist(LIMIT, move || {
+                started.send(()).unwrap();
+                wait.blocking_recv().unwrap();
+                persist()
+            }));
+            ready.await.unwrap();
+            send_persistence(&b, PersistenceResult::Failure).await;
+            assert_eq!(
+                task.await.unwrap().err().unwrap().kind(),
+                io::ErrorKind::PermissionDenied
+            );
+            closed(b._control.owner.0.connection.connection()).await;
+            assert!(coordinator.occupied());
+            assert!(coordinator.acquire().is_err());
+            release.send(()).unwrap();
+            while coordinator.occupied() {
+                tokio::task::yield_now().await;
+            }
+            assert!(coordinator.cooling_down());
+            assert_eq!(
+                TrustStore::open(&fixture.1)
+                    .unwrap()
+                    .status(fixture.2.public_key())
+                    .unwrap(),
+                crate::TrustStatus::Trusted
+            );
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn persistence_rejects_unexpected_and_duplicate_results() {
+        timeout(LIMIT, async {
+            for duplicate in [false, true] {
+                let fixture = setup();
+                let (a, b) = persistence_pair(&fixture).await;
+                let coordinator = a._permit.coordinator();
+                let (release, wait) = oneshot::channel::<()>();
+                let task = tokio::spawn(a.persist(LIMIT, move || {
+                    let _ = wait.blocking_recv();
+                    Ok(())
+                }));
+                if duplicate {
+                    send_persistence(&b, PersistenceResult::Success).await;
+                    send_persistence(&b, PersistenceResult::Success).await;
+                } else {
+                    b._control
+                        .send(ControlMessage::Ping { request_id: 1 })
+                        .await
+                        .unwrap();
+                }
+                assert_eq!(
+                    task.await.unwrap().err().unwrap().kind(),
+                    io::ErrorKind::InvalidData
+                );
+                drop(release);
+                while coordinator.occupied() {
+                    tokio::task::yield_now().await;
+                }
+                assert!(coordinator.cooling_down());
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn persistence_waits_for_write_and_preserves_next_frame() {
+        timeout(LIMIT, async {
+            let fixture = setup();
+            let (mut a, _b) = persistence_pair(&fixture).await;
+            let coordinator = a._permit.coordinator();
+            let (outgoing, mut writes) = mpsc::channel(1);
+            let _keep_writer = std::mem::replace(&mut a._control.outgoing, outgoing);
+            let (reads, incoming) = mpsc::channel(1);
+            let _keep_reader = std::mem::replace(&mut a._control.incoming, incoming);
+            let (persist, _) = a.workers();
+            let (release, wait) = oneshot::channel();
+            let mut task = Box::pin(a.persist(LIMIT, move || {
+                wait.blocking_recv().unwrap();
+                persist()
+            }));
+            reads
+                .try_send(WireMessage::PairingPersistence(PersistenceResult::Success))
+                .unwrap();
+            tokio::select! {
+                biased;
+                _ = &mut task => panic!("completed before persistence"),
+                _ = std::future::ready(()) => {}
+            }
+            assert!(writes.try_recv().is_err());
+            release.send(()).unwrap();
+            let request = tokio::select! {
+                _ = &mut task => panic!("completed before writing"),
+                request = writes.recv() => request.unwrap(),
+            };
+            assert_eq!(
+                request.message,
+                WireMessage::PairingPersistence(PersistenceResult::Success)
+            );
+            tokio::select! {
+                biased;
+                _ = &mut task => panic!("completed before write acknowledgement"),
+                _ = std::future::ready(()) => {}
+            }
+            assert!(coordinator.occupied());
+            request.written.unwrap().send(()).unwrap();
+            let mut paired = task.await.unwrap();
+            reads.try_send(WireMessage::Ping { request_id: 7 }).unwrap();
+            assert_eq!(
+                paired._control.recv_wire().await.unwrap(),
+                Some(WireMessage::Ping { request_id: 7 })
+            );
+            assert!(coordinator.acquire().is_ok());
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn persistence_rejects_traffic_while_write_or_validation_pending() {
+        timeout(LIMIT, async {
+            for validating in [false, true] {
+                for message in [
+                    WireMessage::PairingPersistence(PersistenceResult::Success),
+                    WireMessage::PairingPersistence(PersistenceResult::Failure),
+                    WireMessage::PairingConfirmation(true),
+                    WireMessage::PairingAuthorization(true),
+                    WireMessage::Ping { request_id: 7 },
+                ] {
+                    let fixture = setup();
+                    let (mut a, _b) = persistence_pair(&fixture).await;
+                    let coordinator = a._permit.coordinator();
+                    let connection = a._control.owner.0.connection.connection().clone();
+                    let (outgoing, mut writes) = mpsc::channel(1);
+                    let _keep_writer = std::mem::replace(&mut a._control.outgoing, outgoing);
+                    let (reads, incoming) = mpsc::channel(2);
+                    let _keep_reader = std::mem::replace(&mut a._control.incoming, incoming);
+                    let (persist, validate) = a.workers();
+                    let (started, ready) = oneshot::channel();
+                    let (release, wait) = oneshot::channel();
+                    let (finished, done) = oneshot::channel();
+                    let now = Instant::now();
+                    let task =
+                        tokio::spawn(a.coordinate(now + LIMIT, now + LIMIT, persist, move || {
+                            started.send(()).unwrap();
+                            wait.blocking_recv().unwrap();
+                            let result = validate();
+                            finished.send(()).unwrap();
+                            result
+                        }));
+                    let request = writes.recv().await.unwrap();
+                    assert_eq!(
+                        request.message,
+                        WireMessage::PairingPersistence(PersistenceResult::Success)
+                    );
+                    reads
+                        .try_send(WireMessage::PairingPersistence(PersistenceResult::Success))
+                        .unwrap();
+                    if validating {
+                        request.written.unwrap().send(()).unwrap();
+                        ready.await.unwrap();
+                    }
+                    assert!(coordinator.occupied());
+                    reads.try_send(message).unwrap();
+                    assert_eq!(
+                        task.await.unwrap().err().unwrap().kind(),
+                        io::ErrorKind::InvalidData
+                    );
+                    assert!(connection.close_reason().is_some());
+                    assert!(coordinator.cooling_down());
+                    if validating {
+                        release.send(()).unwrap();
+                        done.await.unwrap();
+                    }
+                }
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn persistence_failed_reporting_preserves_storage_error() {
+        timeout(LIMIT, async {
+            let fixture = setup();
+            let (mut a, _b) = persistence_pair(&fixture).await;
+            let coordinator = a._permit.coordinator();
+            let (outgoing, mut writes) = mpsc::channel(1);
+            let _keep_writer = std::mem::replace(&mut a._control.outgoing, outgoing);
+            TrustStore::open(&fixture.1)
+                .unwrap()
+                .revoke(fixture.2.public_key())
+                .unwrap();
+            let task = tokio::spawn(a.persist_trust());
+            let request = writes.recv().await.unwrap();
+            assert_eq!(
+                request.message,
+                WireMessage::PairingPersistence(PersistenceResult::Failure)
+            );
+            assert!(coordinator.occupied());
+            drop(request);
+            let error = task.await.unwrap().err().unwrap();
+            assert!(matches!(
+                error.get_ref().unwrap().downcast_ref::<crate::TrustError>(),
+                Some(crate::TrustError::Revoked)
+            ));
+            assert!(coordinator.cooling_down());
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn persistence_final_validation_rejects_changes() {
+        timeout(LIMIT, async {
+            for change in 0..5 {
+                let fixture = setup();
+                let (a, mut b) = persistence_pair(&fixture).await;
+                let coordinator = a._permit.coordinator();
+                let task = tokio::spawn(a.persist_trust());
+                assert_eq!(
+                    b._control.recv_wire().await.unwrap(),
+                    Some(WireMessage::PairingPersistence(PersistenceResult::Success))
+                );
+                assert!(coordinator.occupied());
+                let root = fixture.1.root();
+                match change {
+                    0 => {
+                        TrustStore::open(&fixture.1)
+                            .unwrap()
+                            .revoke(fixture.2.public_key())
+                            .unwrap();
+                    }
+                    1 => std::fs::remove_file(root.join("trusted_keys")).unwrap(),
+                    2 => std::fs::rename(
+                        fixture.0.path().join("server/identity"),
+                        root.join("identity"),
+                    )
+                    .unwrap(),
+                    3 => std::fs::write(root.join("trusted_keys"), "invalid").unwrap(),
+                    _ => std::fs::remove_file(root.join("identity")).unwrap(),
+                }
+                send_persistence(&b, PersistenceResult::Success).await;
+                assert!(task.await.unwrap().is_err());
+                assert!(coordinator.cooling_down());
+                closed(b._control.owner.0.connection.connection()).await;
+                assert!(b._control.incoming.try_recv().is_err());
+                if change == 1 {
+                    assert!(!root.join("trusted_keys").exists());
+                }
+                if change == 0 {
+                    assert_eq!(
+                        TrustStore::open(&fixture.1)
+                            .unwrap()
+                            .status(fixture.2.public_key())
+                            .unwrap(),
+                        crate::TrustStatus::Revoked
+                    );
+                }
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn persistence_exchange_and_validation_interruption() {
+        timeout(LIMIT, async {
+            for validating in [false, true] {
+                for action in 0..3 {
+                    let fixture = setup();
+                    let (a, mut b) = persistence_pair(&fixture).await;
+                    let coordinator = a._permit.coordinator();
+                    let connection = a._control.owner.0.connection.connection().clone();
+                    let (persist, validate) = a.workers();
+                    let (started, ready) = oneshot::channel();
+                    let (release, wait) = oneshot::channel();
+                    let now = Instant::now();
+                    let deadline = now
+                        + if action == 0 {
+                            Duration::from_millis(250)
+                        } else {
+                            LIMIT
+                        };
+                    let task =
+                        tokio::spawn(a.coordinate(now + LIMIT, deadline, persist, move || {
+                            started.send(()).unwrap();
+                            wait.blocking_recv().unwrap();
+                            validate()
+                        }));
+                    assert_eq!(
+                        b._control.recv_wire().await.unwrap(),
+                        Some(WireMessage::PairingPersistence(PersistenceResult::Success))
+                    );
+                    if validating {
+                        send_persistence(&b, PersistenceResult::Success).await;
+                        ready.await.unwrap();
+                    }
+                    assert!(coordinator.occupied());
+                    match action {
+                        0 => assert_eq!(
+                            task.await.unwrap().err().unwrap().kind(),
+                            io::ErrorKind::TimedOut
+                        ),
+                        1 => {
+                            task.abort();
+                            assert!(task.await.err().unwrap().is_cancelled());
+                        }
+                        _ => {
+                            drop(b);
+                            assert!(task.await.unwrap().is_err());
+                        }
+                    }
+                    assert!(connection.close_reason().is_some());
+                    assert!(coordinator.cooling_down());
+                    if validating {
+                        release.send(()).unwrap();
+                    }
+                    assert_eq!(
+                        TrustStore::open(&fixture.1)
+                            .unwrap()
+                            .status(fixture.2.public_key())
+                            .unwrap(),
+                        crate::TrustStatus::Trusted
+                    );
+                }
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn persistence_stalled_writes_are_bounded() {
+        timeout(LIMIT, async {
+            for failure in [false, true] {
+                let fixture = setup();
+                let (mut a, b) = persistence_pair(&fixture).await;
+                let coordinator = a._permit.coordinator();
+                let (outgoing, mut writes) = mpsc::channel(1);
+                let _keep_writer = std::mem::replace(&mut a._control.outgoing, outgoing);
+                let (persist, validate) = a.workers();
+                let start = Instant::now();
+                let deadline = start
+                    + if failure {
+                        LIMIT
+                    } else {
+                        Duration::from_millis(250)
+                    };
+                let task = tokio::spawn(a.coordinate(
+                    start + LIMIT,
+                    deadline,
+                    move || {
+                        if failure {
+                            Err(io::Error::other("local error"))
+                        } else {
+                            persist()
+                        }
+                    },
+                    validate,
+                ));
+                let request = writes.recv().await.unwrap();
+                assert_eq!(
+                    request.message,
+                    WireMessage::PairingPersistence(if failure {
+                        PersistenceResult::Failure
+                    } else {
+                        PersistenceResult::Success
+                    })
+                );
+                if !failure {
+                    send_persistence(&b, PersistenceResult::Success).await;
+                }
+                assert!(coordinator.occupied());
+                let error = task.await.unwrap().err().unwrap();
+                if failure {
+                    assert_eq!(error.to_string(), "local error");
+                    assert!(start.elapsed() < Duration::from_secs(2));
+                } else {
+                    assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+                }
+                assert!(coordinator.cooling_down());
+                assert!(request.written.unwrap().send(()).is_err());
+            }
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test]
@@ -1515,6 +2138,7 @@ mod tests {
                     outgoing,
                     incoming,
                     task: None,
+                    pending: None,
                 },
                 code: Zeroizing::new(*b"001234"),
                 deadline: Instant::now() + Duration::from_secs(120),
@@ -1533,6 +2157,14 @@ mod tests {
             // The first poll consumed peer approval and stalled on the write.
             let request = writes.try_recv().unwrap();
             assert_eq!(request.message, approval);
+            reads
+                .try_send(WireMessage::PairingPersistence(PersistenceResult::Success))
+                .unwrap();
+            tokio::select! {
+                biased;
+                _ = &mut pending => panic!("completed before confirmation write"),
+                _ = std::future::ready(()) => {}
+            }
             let next = WireMessage::Ping { request_id: 1 };
             reads.try_send(WireMessage::Ping { request_id: 1 }).unwrap();
             reads
@@ -1541,11 +2173,56 @@ mod tests {
             request.written.unwrap().send(()).unwrap();
 
             let mut confirmed = pending.await.unwrap();
+            assert_eq!(
+                confirmed._control.recv_wire().await.unwrap(),
+                Some(WireMessage::PairingPersistence(PersistenceResult::Success))
+            );
             let incoming = &mut confirmed._control.incoming;
             assert_eq!(incoming.try_recv().unwrap(), next);
             assert_eq!(incoming.try_recv().unwrap(), approval);
             drop(confirmed);
             closed(client.connection.connection()).await;
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn confirmation_early_persistence_requires_approval_and_written_frame() {
+        timeout(LIMIT, async {
+            for remote_approved in [false, true] {
+                let (mut local, peer) = verifications().await;
+                let coordinator = local.permit.coordinator();
+                let (outgoing, mut writes) = mpsc::channel(1);
+                let _keep_writer = std::mem::replace(&mut local.control.outgoing, outgoing);
+                let (reads, incoming) = mpsc::channel(2);
+                let _keep_reader = std::mem::replace(&mut local.control.incoming, incoming);
+                if remote_approved {
+                    reads
+                        .try_send(WireMessage::PairingConfirmation(true))
+                        .unwrap();
+                }
+                reads
+                    .try_send(WireMessage::PairingPersistence(PersistenceResult::Success))
+                    .unwrap();
+                let mut task = Box::pin(local.confirm(submit(peer.display_code().unwrap())));
+                tokio::select! {
+                    biased;
+                    result = &mut task => {
+                        assert!(!remote_approved);
+                        assert_eq!(result.err().unwrap().kind(), io::ErrorKind::InvalidData);
+                    }
+                    _ = std::future::ready(()) => {
+                        assert!(remote_approved);
+                        let request = writes.try_recv().unwrap();
+                        assert_eq!(request.message, WireMessage::PairingConfirmation(true));
+                        assert!(coordinator.occupied());
+                        drop(request);
+                        assert_eq!(task.await.err().unwrap().kind(), io::ErrorKind::BrokenPipe);
+                    }
+                }
+                assert!(coordinator.cooling_down());
+            }
         })
         .await
         .unwrap();
@@ -1638,6 +2315,11 @@ mod tests {
         timeout(LIMIT, async {
             for messages in [
                 vec![WireMessage::PairingConfirmation(false)],
+                vec![WireMessage::PairingPersistence(PersistenceResult::Success)],
+                vec![
+                    WireMessage::PairingConfirmation(true),
+                    WireMessage::PairingPersistence(PersistenceResult::Success),
+                ],
                 vec![WireMessage::PairingAuthorization(true)],
                 vec![WireMessage::Ping { request_id: 1 }],
                 vec![
@@ -2004,6 +2686,7 @@ mod tests {
     async fn authorization_invalid_messages() {
         timeout(LIMIT, async {
             for messages in [
+                vec![WireMessage::PairingPersistence(PersistenceResult::Success)],
                 vec![WireMessage::Ping { request_id: 0 }],
                 vec![WireMessage::PairingCommitment([0; 32])],
                 vec![WireMessage::PairingReveal(Zeroizing::new([0; 32]))],
@@ -2117,12 +2800,20 @@ mod tests {
     #[tokio::test]
     async fn pairing_rejects_invalid_sequences() {
         timeout(LIMIT, async {
-            for sequence in [vec![6], vec![5, 5], vec![5, 6], vec![2]] {
+            for sequence in [
+                vec![6],
+                vec![5, 5],
+                vec![5, 6],
+                vec![2],
+                vec![9],
+                vec![5, 9],
+            ] {
                 let (task, mut peer, coordinator) = pending_pairing().await;
                 for (index, tag) in sequence.into_iter().enumerate() {
                     let message = match tag {
                         5 => WireMessage::PairingCommitment([0; 32]),
                         6 => WireMessage::PairingReveal(Zeroizing::new([0; 32])),
+                        9 => WireMessage::PairingPersistence(PersistenceResult::Success),
                         _ => WireMessage::Ping { request_id: 0 },
                     };
                     peer.enqueue(WriteRequest {
@@ -2208,6 +2899,7 @@ mod tests {
             for message in [
                 WireMessage::PairingAuthorization(true),
                 WireMessage::PairingConfirmation(true),
+                WireMessage::PairingPersistence(PersistenceResult::Success),
                 WireMessage::PairingCommitment([0; 32]),
                 WireMessage::PairingReveal(Zeroizing::new([0; 32])),
             ] {
@@ -2275,9 +2967,10 @@ mod tests {
     #[tokio::test]
     async fn trust_exchange_rejects_unexpected_and_malformed_frames() {
         timeout(LIMIT, async {
-            for tag in [1, 2, 3, 4] {
+            for tag in [1, 2, 3, 4, 9] {
                 let (local, mut send, _recv, remote) = raw_peer().await;
-                framing::write_frame(&mut send, &[0x92, tag, 0x91, 2], MAX_CONTROL_PAYLOAD)
+                let value = if tag == 9 { 1 } else { 2 };
+                framing::write_frame(&mut send, &[0x92, tag, 0x91, value], MAX_CONTROL_PAYLOAD)
                     .await
                     .unwrap();
                 assert_eq!(
