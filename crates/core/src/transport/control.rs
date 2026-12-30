@@ -1090,6 +1090,8 @@ async fn receive_hello(recv: &mut quinn::RecvStream) -> io::Result<()> {
 
 #[cfg(all(test, unix))]
 mod tests {
+    #[path = "lifecycle.rs"]
+    mod lifecycle;
     use super::*;
     use crate::transport::{PEER_REVOKED, TRUST_FAILED};
     use crate::{
@@ -1345,13 +1347,24 @@ mod tests {
     }
 
     async fn verify_exchanges(
-        (a, b): (TrustExchange, TrustExchange),
+        exchanges: (TrustExchange, TrustExchange),
     ) -> (PairingVerification, PairingVerification) {
-        let local = PairingCoordinator::new();
-        let peer = PairingCoordinator::new();
+        verify_with(
+            exchanges,
+            &PairingCoordinator::new(),
+            &PairingCoordinator::new(),
+        )
+        .await
+    }
+
+    async fn verify_with(
+        (a, b): (TrustExchange, TrustExchange),
+        local: &PairingCoordinator,
+        peer: &PairingCoordinator,
+    ) -> (PairingVerification, PairingVerification) {
         let (a, b) = tokio::join!(
-            a.authorize_pairing(&local, approve()),
-            b.authorize_pairing(&peer, approve())
+            a.authorize_pairing(local, approve()),
+            b.authorize_pairing(peer, approve())
         );
         let (a, b) = tokio::join!(
             a.unwrap().exchange_pairing_nonces(),
