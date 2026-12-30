@@ -3,5 +3,5 @@ pub use storage::Storage;
 pub mod identity;
 pub use identity::{Identity, IdentityError};
 pub mod trust;
-pub use trust::{TrustError, TrustStatus, TrustStore};
+pub use trust::{ForgetPolicy, TrustError, TrustStatus, TrustStore};
 pub mod transport;

@@ -9,6 +9,12 @@ pub enum TrustStatus {
     Revoked,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ForgetPolicy {
+    TrustedOnly,
+    IncludeRevoked,
+}
+
 #[derive(Debug)]
 pub enum TrustError {
     Io(io::Error),
@@ -21,6 +27,7 @@ pub enum TrustError {
     InvalidMutationKey,
     Revoked,
     NotRevoked,
+    RevokedForgetRequiresConsent,
     Persistence {
         filename: &'static str,
         source: io::Error,
@@ -45,6 +52,9 @@ impl fmt::Display for TrustError {
                 f.write_str("expected an OpenSSH Ed25519 key with a safe comment")
             }
             Self::Revoked => f.write_str("revoked keys require explicit restoration"),
+            Self::RevokedForgetRequiresConsent => {
+                f.write_str("forgetting a revoked key requires IncludeRevoked")
+            }
             Self::NotRevoked => f.write_str("only revoked keys can be restored"),
             Self::Persistence { filename, source } => write!(
                 f,
@@ -128,6 +138,10 @@ impl TrustStore {
         self.mutate(key, Mutation::Restore)
     }
 
+    pub fn forget(&mut self, key: &PublicKey, policy: ForgetPolicy) -> Result<bool, TrustError> {
+        self.mutate(key, Mutation::Forget(policy))
+    }
+
     fn mutate(&mut self, key: &PublicKey, action: Mutation) -> Result<bool, TrustError> {
         #[cfg(not(unix))]
         {
@@ -159,6 +173,19 @@ impl TrustStore {
                         persist(&self.storage, &directory, "revoked_keys", revoked)?;
                     }
                     Ok(true)
+                }
+                Mutation::Forget(ForgetPolicy::TrustedOnly) if is_revoked => {
+                    Err(TrustError::RevokedForgetRequiresConsent)
+                }
+                Mutation::Forget(_) => {
+                    // Keep revocation in force until removal from trusted_keys is durable.
+                    if trusted.remove(&data).is_some() {
+                        persist(&self.storage, &directory, "trusted_keys", trusted)?;
+                    }
+                    if revoked.remove(&data).is_some() {
+                        persist(&self.storage, &directory, "revoked_keys", revoked)?;
+                    }
+                    Ok(is_trusted || is_revoked)
                 }
                 Mutation::Revoke => {
                     if !is_revoked {
@@ -209,6 +236,7 @@ enum Mutation {
     Trust,
     Revoke,
     Restore,
+    Forget(ForgetPolicy),
 }
 
 #[cfg(unix)]
@@ -595,6 +623,12 @@ mod tests {
             Err(TrustError::InvalidMutationKey)
         ));
         assert!(store.trust(&key(1)).unwrap());
+        for invalid in [&unsafe_key, &other_key()] {
+            assert!(matches!(
+                store.forget(invalid, ForgetPolicy::IncludeRevoked),
+                Err(TrustError::InvalidMutationKey)
+            ));
+        }
         assert!(matches!(
             store.trust(&unsafe_key),
             Err(TrustError::InvalidMutationKey)
@@ -645,6 +679,100 @@ mod tests {
             TrustStore::open(&storage).unwrap().status(&key(0)).unwrap(),
             TrustStatus::Revoked
         );
+    }
+
+    #[test]
+    fn forget_unknown_and_trusted_with_each_policy() {
+        for policy in [ForgetPolicy::TrustedOnly, ForgetPolicy::IncludeRevoked] {
+            let (_temp, storage) = setup();
+            let mut store = TrustStore::open(&storage).unwrap();
+            let peer = key(1);
+            assert!(!store.forget(&peer, policy).unwrap());
+            assert!(!storage.root().join("trusted_keys").exists());
+            assert!(!storage.root().join("revoked_keys").exists());
+
+            assert!(store.trust(&peer).unwrap());
+            let mut renamed = peer.clone();
+            renamed.set_comment("renamed");
+            assert!(store.forget(&renamed, policy).unwrap());
+            assert_eq!(store.status(&peer).unwrap(), TrustStatus::Unknown);
+            let mut reopened = TrustStore::open(&storage).unwrap();
+            assert_eq!(reopened.status(&peer).unwrap(), TrustStatus::Unknown);
+            assert!(!reopened.forget(&peer, policy).unwrap());
+            assert!(reopened.trust(&peer).unwrap());
+        }
+    }
+
+    #[test]
+    fn forget_uses_current_revocation_and_preserves_other_peers() {
+        let (_temp, storage) = setup();
+        let mut store = TrustStore::open(&storage).unwrap();
+        let peer = key(1);
+        store.trust(&peer).unwrap();
+        let mut other = TrustStore::open(&storage).unwrap();
+        other.revoke(&peer).unwrap();
+        other.trust(&key(2)).unwrap();
+        other.revoke(&key(3)).unwrap();
+        assert!(matches!(
+            store.forget(&peer, ForgetPolicy::TrustedOnly),
+            Err(TrustError::RevokedForgetRequiresConsent)
+        ));
+        assert_eq!(store.status(&peer).unwrap(), TrustStatus::Revoked);
+        assert!(store.forget(&peer, ForgetPolicy::IncludeRevoked).unwrap());
+        let reopened = TrustStore::open(&storage).unwrap();
+        assert_eq!(reopened.status(&peer).unwrap(), TrustStatus::Unknown);
+        assert_eq!(reopened.status(&key(2)).unwrap(), TrustStatus::Trusted);
+        assert_eq!(reopened.status(&key(3)).unwrap(), TrustStatus::Revoked);
+    }
+
+    #[test]
+    fn forget_overlap_requires_explicit_policy() {
+        let (_temp, storage) = setup();
+        let peer = key(1);
+        let line = peer.to_openssh().unwrap();
+        for name in ["trusted_keys", "revoked_keys"] {
+            write(&storage, name, &line);
+        }
+        let mut store = TrustStore::open(&storage).unwrap();
+        assert!(matches!(
+            store.forget(&peer, ForgetPolicy::TrustedOnly),
+            Err(TrustError::RevokedForgetRequiresConsent)
+        ));
+        assert_eq!(store.status(&peer).unwrap(), TrustStatus::Revoked);
+        for name in ["trusted_keys", "revoked_keys"] {
+            assert_eq!(fs::read_to_string(storage.root().join(name)).unwrap(), line);
+        }
+        assert!(store.forget(&peer, ForgetPolicy::IncludeRevoked).unwrap());
+        assert_eq!(
+            TrustStore::open(&storage).unwrap().status(&peer).unwrap(),
+            TrustStatus::Unknown
+        );
+    }
+
+    #[test]
+    fn interrupted_forget_preserves_revocation() {
+        let (_temp, storage) = setup();
+        let peer = key(1);
+        let mut store = TrustStore::open(&storage).unwrap();
+        store.revoke(&peer).unwrap();
+        write(&storage, "trusted_keys", peer.to_openssh().unwrap());
+        FAIL_AFTER_REPLACE.set(true);
+        assert!(matches!(
+            store.forget(&peer, ForgetPolicy::IncludeRevoked),
+            Err(TrustError::Persistence {
+                filename: "trusted_keys",
+                ..
+            })
+        ));
+        assert_unavailable(&store);
+        assert!(
+            fs::read(storage.root().join("trusted_keys"))
+                .unwrap()
+                .is_empty()
+        );
+        store.refresh().unwrap();
+        assert_eq!(store.status(&peer).unwrap(), TrustStatus::Revoked);
+        assert!(store.forget(&peer, ForgetPolicy::IncludeRevoked).unwrap());
     }
 
     #[test]
