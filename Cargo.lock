@@ -150,6 +150,7 @@ dependencies = [
  "serde",
  "sha2",
  "ssh-key",
+ "subtle",
  "tempfile",
  "tokio",
  "zeroize",

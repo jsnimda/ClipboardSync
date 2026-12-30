@@ -3,6 +3,7 @@ use super::{
     protocol::{self, ControlMessage as WireMessage, MAX_CONTROL_PAYLOAD, PROTOCOL_VERSION},
 };
 use std::{io, time::Duration};
+use tokio::time::Instant;
 use zeroize::Zeroizing;
 
 use super::{CONTROL_FAILED, SHUTDOWN};
@@ -16,6 +17,7 @@ use tokio::{
 const OUTGOING_CAPACITY: usize = 32;
 const INCOMING_CAPACITY: usize = 32;
 const REJECTION_TIMEOUT: Duration = Duration::from_secs(1);
+const VERIFICATION_TIMEOUT: Duration = Duration::from_secs(120);
 const FRAME_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -174,6 +176,7 @@ const SAS_LABEL: &[u8] = b"ClipboardSync pairing sas v1";
 pub struct PairingVerification {
     control: ControlConnection,
     code: Zeroizing<[u8; 6]>,
+    deadline: Instant,
 }
 
 impl PairingContext {
@@ -200,6 +203,7 @@ impl PairingContext {
         Ok(PairingVerification {
             control: self._exchange.control,
             code: verification_code(&output)?,
+            deadline: Instant::now() + VERIFICATION_TIMEOUT,
         })
     }
 }
@@ -223,12 +227,75 @@ fn verification_code(output: &[u8; 32]) -> io::Result<Zeroizing<[u8; 6]>> {
     ))
 }
 
+/// Single local decision. Only the connector may submit a code.
+pub enum PairingDecision {
+    Approve,
+    SubmitCode(Zeroizing<String>),
+    Reject,
+}
+
+/// Local evidence of mutual confirmation. Peer approval is a claim and cannot
+/// establish that the peer enforced its UI or completed simultaneously.
+/// Dropping this state closes the connection.
+pub struct ConfirmedPairing {
+    _control: ControlConnection,
+}
+
+fn normalize_verification_code(input: &str) -> Option<Zeroizing<[u8; 6]>> {
+    let mut digits = Zeroizing::new([0; 6]);
+    match input.as_bytes() {
+        bytes if bytes.len() == 6 => digits.copy_from_slice(bytes),
+        bytes if bytes.len() == 7 && bytes[3] == b' ' => {
+            digits[..3].copy_from_slice(&bytes[..3]);
+            digits[3..].copy_from_slice(&bytes[4..]);
+        }
+        _ => return None,
+    }
+    digits.iter().all(u8::is_ascii_digit).then_some(digits)
+}
+
 impl PairingVerification {
-    /// Returns the listener's code as `XXX XXX`. Connectors receive `None`.
+    /// Confirm within 120 seconds of derivation. Failure or cancellation closes
+    /// the connection. Promptly confirm or drop abandoned states, since no timer
+    /// closes an idle state. Callers must clear display strings and external copies.
+    /// Zeroization cannot guarantee removal of compiler or library copies.
+    pub async fn confirm<F>(self, decision: F) -> io::Result<ConfirmedPairing>
+    where
+        F: Future<Output = PairingDecision>,
+    {
+        use subtle::ConstantTimeEq;
+        let Self {
+            mut control,
+            code,
+            deadline,
+        } = self;
+        let side = control.owner.0.connection.connection().side();
+        let validate = async move {
+            let approved = match (side, decision.await) {
+                (quinn::Side::Server, PairingDecision::Approve) => true,
+                (quinn::Side::Client, PairingDecision::SubmitCode(input)) => {
+                    normalize_verification_code(&input)
+                        .is_some_and(|digits| bool::from(digits.ct_eq(&*code)))
+                }
+                _ => false,
+            };
+            drop(code);
+            approved
+        };
+        control
+            .mutual_decision(validate, deadline, DecisionStage::Confirmation)
+            .await?;
+        Ok(ConfirmedPairing { _control: control })
+    }
+
+    /// Returns the listener's code as `XXX XXX`. Connectors and expired
+    /// verification states return `None`.
     /// The caller is responsible for handling the verification material and
     /// limiting the lifetime of the returned string.
     pub fn display_code(&self) -> Option<String> {
-        if self.control.owner.0.connection.connection().side() != quinn::Side::Server {
+        if Instant::now() >= self.deadline
+            || self.control.owner.0.connection.connection().side() != quinn::Side::Server
+        {
             return None;
         }
         let mut formatted = String::with_capacity(7);
@@ -292,15 +359,51 @@ impl TrustExchange {
                 "pairing unnecessary",
             ));
         }
-        let control = &mut self.control;
+        self.control
+            .mutual_decision(
+                async { matches!(decision.await, PairingAuthorization::Authorize) },
+                Instant::now() + timeout,
+                DecisionStage::Authorization,
+            )
+            .await
+    }
+}
+
+#[derive(Clone, Copy)]
+enum DecisionStage {
+    Authorization,
+    Confirmation,
+}
+
+impl ControlConnection {
+    /// Stop reading once both approvals and the local write are complete.
+    /// The next stage must validate remaining frames and reject unexpected
+    /// messages, including duplicate decisions from earlier stages.
+    async fn mutual_decision(
+        &mut self,
+        decision: impl Future<Output = bool>,
+        expires: Instant,
+        stage: DecisionStage,
+    ) -> io::Result<()> {
+        if Instant::now() >= expires {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        let control = self;
         let outgoing = &control.outgoing;
         let write = async {
-            let approved = matches!(decision.await, PairingAuthorization::Authorize);
+            let approved = decision.await;
             let send = async {
                 let (written, completion) = oneshot::channel();
                 outgoing
                     .send(WriteRequest {
-                        message: WireMessage::PairingAuthorization(approved),
+                        message: match stage {
+                            DecisionStage::Authorization => {
+                                WireMessage::PairingAuthorization(approved)
+                            }
+                            DecisionStage::Confirmation => {
+                                WireMessage::PairingConfirmation(approved)
+                            }
+                        },
                         written: Some(written),
                     })
                     .await
@@ -323,26 +426,44 @@ impl TrustExchange {
         tokio::pin!(write);
         let mut local = false;
         let mut remote = false;
-        let deadline = tokio::time::sleep(timeout);
+        let deadline = tokio::time::sleep_until(expires);
         tokio::pin!(deadline);
         loop {
             tokio::select! {
                 biased;
                 _ = &mut deadline => return Err(io::Error::from(io::ErrorKind::TimedOut)),
-                // A peer can start nonce exchange as soon as it receives our
-                // approval. Observe a completed write before reading its next frame.
+                // The peer can advance as soon as it receives our approval.
+                // Observe a completed write before reading its next frame.
                 result = &mut write, if !local => {
                     result?;
                     local = true;
                 }
-                message = control.incoming.recv() => match message {
-                    Some(WireMessage::PairingAuthorization(false)) => return Err(io::Error::new(io::ErrorKind::PermissionDenied,"peer rejection")),
-                    Some(WireMessage::PairingAuthorization(true)) if !remote => remote = true,
-                    Some(_) => return Err(io::Error::new(io::ErrorKind::InvalidData,"unexpected authorization message")),
-                    None => return Err(io::Error::from(io::ErrorKind::UnexpectedEof)),
-                },
+                message = control.incoming.recv() => {
+                    let approved = match (stage, message) {
+                        (DecisionStage::Authorization, Some(WireMessage::PairingAuthorization(value))) |
+                        (DecisionStage::Confirmation, Some(WireMessage::PairingConfirmation(value))) => value,
+                        (_,None) => return Err(io::ErrorKind::UnexpectedEof.into()),
+                        _ => return Err(io::Error::new(io::ErrorKind::InvalidData,match stage {
+                            DecisionStage::Authorization => "unexpected authorization message",
+                            DecisionStage::Confirmation => "unexpected confirmation message",
+                        })),
+                    };
+                    if !approved {
+                        return Err(io::Error::new(io::ErrorKind::PermissionDenied,"peer rejection"));
+                    }
+                    if remote {
+                        return Err(io::Error::new(io::ErrorKind::InvalidData, match stage {
+                            DecisionStage::Authorization => "unexpected authorization message",
+                            DecisionStage::Confirmation => "duplicate confirmation",
+                        }));
+                    }
+                    remote = true;
+                }
             }
             if local && remote {
+                if Instant::now() >= expires {
+                    return Err(io::ErrorKind::TimedOut.into());
+                }
                 if control
                     .owner
                     .0
@@ -852,8 +973,14 @@ mod tests {
                         display.as_bytes()[..3] == b.code[..3]
                             && display.as_bytes()[4..] == b.code[3..]
                     );
-                    drop(a);
+                    let (a, b) = tokio::join!(
+                        a.confirm(submit(display)),
+                        b.confirm(async { PairingDecision::Approve })
+                    );
+                    let b = b.unwrap();
+                    drop(a.unwrap());
                     closed(&remote).await;
+                    drop(b);
                 }
                 closed(&remote).await;
                 let other = Storage::open(fixture.0.path().join("server")).unwrap();
@@ -888,6 +1015,286 @@ mod tests {
         let (a, b) = tokio::join!(a.establish_control(), b.establish_control());
         let (a, b) = tokio::join!(a.unwrap().exchange_trust(), b.unwrap().exchange_trust());
         (a.unwrap(), b.unwrap())
+    }
+
+    async fn verifications() -> (PairingVerification, PairingVerification) {
+        let (a, b) = exchanges().await;
+        let (a, b) = tokio::join!(
+            a.authorize_pairing(approve()),
+            b.authorize_pairing(approve())
+        );
+        let (a, b) = tokio::join!(
+            a.unwrap().exchange_pairing_nonces(),
+            b.unwrap().exchange_pairing_nonces()
+        );
+        (
+            a.unwrap().derive_verification().unwrap(),
+            b.unwrap().derive_verification().unwrap(),
+        )
+    }
+
+    async fn submit(input: String) -> PairingDecision {
+        PairingDecision::SubmitCode(Zeroizing::new(input))
+    }
+
+    #[test]
+    fn confirmation_formats() {
+        for input in ["001234", "001 234"] {
+            assert!(*normalize_verification_code(input).unwrap() == *b"001234");
+        }
+        for input in [
+            " 001234",
+            "001234 ",
+            "001-234",
+            "001  234",
+            "001\t234",
+            "１２３４５６",
+            "١٢٣",
+            "12345",
+            "1234567",
+            "12 3456",
+            "123abc",
+        ] {
+            assert!(normalize_verification_code(input).is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn confirmation_preserves_queued_frames_at_stage_boundary() {
+        timeout(LIMIT, async {
+            let (client, listener) = peers((PeerTrust::Unknown, PeerTrust::Unknown)).await;
+            let (outgoing, mut writes) = mpsc::channel(OUTGOING_CAPACITY);
+            let (reads, incoming) = mpsc::channel(INCOMING_CAPACITY);
+            let verification = PairingVerification {
+                control: ControlConnection {
+                    owner: ControlOwner(listener),
+                    outgoing,
+                    incoming,
+                    task: None,
+                },
+                code: Zeroizing::new(*b"001234"),
+                deadline: Instant::now() + Duration::from_secs(120),
+            };
+            let approval = WireMessage::PairingConfirmation(true);
+            reads
+                .try_send(WireMessage::PairingConfirmation(true))
+                .unwrap();
+            let mut pending = Box::pin(verification.confirm(async { PairingDecision::Approve }));
+            tokio::select! {
+                biased;
+                _ = &mut pending => panic!("completed before write acknowledgement"),
+                _ = std::future::ready(()) => {}
+            }
+            // The first poll consumed peer approval and stalled on the write.
+            let request = writes.try_recv().unwrap();
+            assert_eq!(request.message, approval);
+            let next = WireMessage::Ping { request_id: 1 };
+            reads.try_send(WireMessage::Ping { request_id: 1 }).unwrap();
+            reads
+                .try_send(WireMessage::PairingConfirmation(true))
+                .unwrap();
+            request.written.unwrap().send(()).unwrap();
+
+            let mut confirmed = pending.await.unwrap();
+            let incoming = &mut confirmed._control.incoming;
+            assert_eq!(incoming.try_recv().unwrap(), next);
+            assert_eq!(incoming.try_recv().unwrap(), approval);
+            drop(confirmed);
+            closed(client.connection.connection()).await;
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn confirmation_order_and_drop() {
+        timeout(LIMIT, async {
+            for listener_first in [true, false] {
+                let (a, b) = verifications().await;
+                let code = b.display_code().unwrap();
+                let (first, second, initial, final_decision) = if listener_first {
+                    (
+                        b,
+                        a,
+                        PairingDecision::Approve,
+                        submit(code.replace(' ', "")).await,
+                    )
+                } else {
+                    (a, b, submit(code).await, PairingDecision::Approve)
+                };
+                let remote = first.control.owner.0.connection.connection().clone();
+                let mut first = tokio::spawn(first.confirm(async { initial }));
+                while second.control.incoming.is_empty() {
+                    tokio::task::yield_now().await;
+                }
+                let (grant, decision) = oneshot::channel();
+                let mut pending = Box::pin(second.confirm(async { decision.await.unwrap() }));
+                tokio::select! {
+                    biased;
+                    _ = &mut pending => panic!("approval bypassed"),
+                    _ = &mut first => panic!("premature frame"),
+                    _ = std::future::ready(()) => {}
+                }
+                grant.send(final_decision).ok().unwrap();
+                let second = pending.await.unwrap();
+                let first = first.await.unwrap().unwrap();
+                drop(second);
+                closed(&remote).await;
+                drop(first);
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn confirmation_rejections() {
+        timeout(LIMIT, async {
+            for case in 0..5 {
+                let (a, b) = verifications().await;
+                let mut code = b.display_code().unwrap();
+                let (local, mut peer, decision) = match case {
+                    0 => (a, b, PairingDecision::Approve),
+                    1 => (b, a, submit(code).await),
+                    2 => (a, b, submit("123-456".into()).await),
+                    3 => {
+                        let digit = if code.starts_with('0') { "1" } else { "0" };
+                        code.replace_range(..1, digit);
+                        (a, b, submit(code).await)
+                    }
+                    _ => (b, a, PairingDecision::Reject),
+                };
+                let (result, received) =
+                    tokio::join!(local.confirm(async { decision }), peer.control.recv_wire());
+                assert_eq!(
+                    result.err().unwrap().kind(),
+                    io::ErrorKind::PermissionDenied
+                );
+                assert_eq!(
+                    received.unwrap(),
+                    Some(WireMessage::PairingConfirmation(false))
+                );
+                closed(peer.control.owner.0.connection.connection()).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn confirmation_remote_failures() {
+        timeout(LIMIT, async {
+            for messages in [
+                vec![WireMessage::PairingConfirmation(false)],
+                vec![WireMessage::PairingAuthorization(true)],
+                vec![WireMessage::Ping { request_id: 1 }],
+                vec![
+                    WireMessage::PairingConfirmation(true),
+                    WireMessage::PairingConfirmation(true),
+                ],
+            ] {
+                let (local, peer) = verifications().await;
+                let rejected = messages[0] == WireMessage::PairingConfirmation(false);
+                for message in messages {
+                    peer.control
+                        .enqueue(WriteRequest {
+                            message,
+                            written: None,
+                        })
+                        .await
+                        .unwrap();
+                }
+                let error = local.confirm(std::future::pending()).await.err().unwrap();
+                assert_eq!(
+                    error.kind(),
+                    if rejected {
+                        io::ErrorKind::PermissionDenied
+                    } else {
+                        io::ErrorKind::InvalidData
+                    }
+                );
+                closed(peer.control.owner.0.connection.connection()).await;
+            }
+            let (local, peer) = verifications().await;
+            drop(peer);
+            assert!(local.confirm(std::future::pending()).await.is_err());
+            let (local, peer) = verifications().await;
+            let mut pending = Box::pin(local.confirm(std::future::pending()));
+            assert!(
+                std::future::poll_fn(|cx| std::task::Poll::Ready(
+                    pending.as_mut().poll(cx).is_pending()
+                ))
+                .await
+            );
+            drop(pending);
+            closed(peer.control.owner.0.connection.connection()).await;
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn confirmation_deadline() {
+        timeout(LIMIT, async {
+            let (a, mut b) = verifications().await;
+            b.deadline = Instant::now();
+            assert!(b.display_code().is_none());
+            assert_eq!(
+                b.confirm(async { panic!("expired decision polled") })
+                    .await
+                    .err()
+                    .unwrap()
+                    .kind(),
+                io::ErrorKind::TimedOut
+            );
+            closed(a.control.owner.0.connection.connection()).await;
+            let (a, mut b) = verifications().await;
+            tokio::time::pause();
+            let remaining = Duration::from_millis(50);
+            b.deadline = Instant::now() + remaining;
+            let mut pending = Box::pin(b.confirm(std::future::pending()));
+            tokio::select! {
+                biased;
+                _ = &mut pending => panic!("premature completion"),
+                _ = std::future::ready(()) => {}
+            }
+            tokio::time::advance(remaining).await;
+            let result = timeout(Duration::from_secs(1), pending).await;
+            tokio::time::resume();
+            let error = result.unwrap().err().unwrap();
+            assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+            closed(a.control.owner.0.connection.connection()).await;
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn confirmation_interrupted_write() {
+        timeout(LIMIT, async {
+            let (a, b) = peers((PeerTrust::Unknown, PeerTrust::Unknown)).await;
+            let (send, mut sink) = tokio::io::duplex(1);
+            let (mut source, recv) = tokio::io::duplex(64);
+            let local = PairingVerification {
+                control: ControlConnection::start(ControlOwner(a), send, recv),
+                code: Zeroizing::new(*b"001234"),
+                deadline: Instant::now() + Duration::from_secs(120),
+            };
+            let task = tokio::spawn(local.confirm(submit("001 234".into())));
+            tokio::io::AsyncReadExt::read_exact(&mut sink, &mut [0])
+                .await
+                .unwrap();
+            framing::write_frame(&mut source, &[0x92, 8, 0x91, 0], MAX_CONTROL_PAYLOAD)
+                .await
+                .unwrap();
+            assert_eq!(
+                task.await.unwrap().err().unwrap().kind(),
+                io::ErrorKind::PermissionDenied
+            );
+            closed(b.connection.connection()).await;
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test]
@@ -1229,6 +1636,7 @@ mod tests {
         timeout(LIMIT, async {
             for message in [
                 WireMessage::PairingAuthorization(true),
+                WireMessage::PairingConfirmation(true),
                 WireMessage::PairingCommitment([0; 32]),
                 WireMessage::PairingReveal(Zeroizing::new([0; 32])),
             ] {
