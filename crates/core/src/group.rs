@@ -1,4 +1,4 @@
-use std::{collections::BTreeSet, io};
+use std::{collections::BTreeSet, fmt, io};
 
 /// Canonical Ed25519 public key bytes. Possession of an ID implies no trust.
 pub type DeviceId = [u8; 32];
@@ -78,6 +78,70 @@ impl MembershipSnapshot {
     pub fn member_count(&self) -> usize {
         self.members.len()
     }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum JoinPlan {
+    AlreadySameGroup,
+    Proposed(MembershipSnapshot),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum MembershipError {
+    InconsistentSession,
+    OverlappingMembership,
+    UnsupportedMerge,
+    EpochOverflow,
+    InvalidProposal,
+}
+
+impl fmt::Display for MembershipError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::InconsistentSession => "snapshots disagree for the same session",
+            Self::OverlappingMembership => "distinct sessions share members",
+            Self::UnsupportedMerge => "merging multi-member groups is unsupported",
+            Self::EpochOverflow => "membership epoch overflow",
+            Self::InvalidProposal => "invalid proposed membership",
+        })
+    }
+}
+
+impl std::error::Error for MembershipError {}
+
+/// Checks structural eligibility only. A proposal requires separate admission
+/// authorization and grants no synchronization permissions.
+pub fn plan_join(
+    first: &MembershipSnapshot,
+    second: &MembershipSnapshot,
+) -> Result<JoinPlan, MembershipError> {
+    if first == second {
+        return Ok(JoinPlan::AlreadySameGroup);
+    }
+    if first.session_id == second.session_id {
+        return Err(MembershipError::InconsistentSession);
+    }
+    if !first.members.is_disjoint(&second.members) {
+        return Err(MembershipError::OverlappingMembership);
+    }
+
+    let (session, epoch) = match (first.member_count(), second.member_count()) {
+        (1, 1) => (
+            first.session_id.min(second.session_id),
+            MembershipEpoch::INITIAL,
+        ),
+        (1, _) => (second.session_id, second.epoch),
+        (_, 1) => (first.session_id, first.epoch),
+        _ => return Err(MembershipError::UnsupportedMerge),
+    };
+    let next_epoch = epoch
+        .value()
+        .checked_add(1)
+        .ok_or(MembershipError::EpochOverflow)?;
+    let members = first.members.union(&second.members).copied().collect();
+    MembershipSnapshot::new(session, MembershipEpoch(next_epoch), members)
+        .map(JoinPlan::Proposed)
+        .map_err(|_| MembershipError::InvalidProposal)
 }
 
 #[derive(Debug)]
@@ -201,6 +265,107 @@ mod tests {
         assert!(
             MembershipSnapshot::new(session, MembershipEpoch::INITIAL, BTreeSet::from([A, B]))
                 .is_err()
+        );
+    }
+
+    const C: DeviceId = [3; 32];
+    const D: DeviceId = [4; 32];
+
+    fn snapshot(session: u8, epoch: u64, members: &[DeviceId]) -> MembershipSnapshot {
+        MembershipSnapshot::new(
+            GroupSessionId::from_bytes([session; 32]),
+            MembershipEpoch(epoch),
+            members.iter().copied().collect(),
+        )
+        .unwrap()
+    }
+
+    fn check_join(
+        first: &MembershipSnapshot,
+        second: &MembershipSnapshot,
+        expected: Result<JoinPlan, MembershipError>,
+    ) {
+        let original = (first.clone(), second.clone());
+        assert_eq!(plan_join(first, second), expected);
+        assert_eq!(plan_join(second, first), expected);
+        assert_eq!((first, second), (&original.0, &original.1));
+    }
+
+    #[test]
+    fn singletons_choose_smaller_session_at_epoch_one() {
+        check_join(
+            &snapshot(9, 0, &[A]),
+            &snapshot(2, 0, &[B]),
+            Ok(JoinPlan::Proposed(snapshot(2, 1, &[A, B]))),
+        );
+    }
+
+    #[test]
+    fn candidate_preserves_group_session_and_advances_epoch() {
+        let group = Group {
+            local_device: C,
+            snapshot: snapshot(9, 7, &[C, A]),
+        };
+        let candidate = snapshot(2, 0, &[B]);
+        let expected = snapshot(9, 8, &[A, B, C]);
+        check_join(
+            group.snapshot(),
+            &candidate,
+            Ok(JoinPlan::Proposed(expected)),
+        );
+        let JoinPlan::Proposed(proposal) = plan_join(group.snapshot(), &candidate).unwrap() else {
+            panic!("expected proposal");
+        };
+        assert_eq!(
+            proposal.members().iter().copied().collect::<Vec<_>>(),
+            [A, B, C]
+        );
+        assert_eq!(group.local_device(), C);
+        assert_eq!(group.snapshot(), &snapshot(9, 7, &[A, C]));
+    }
+
+    #[test]
+    fn identical_snapshots_need_no_transition() {
+        for state in [snapshot(1, 0, &[A]), snapshot(2, u64::MAX, &[A, B])] {
+            check_join(&state, &state.clone(), Ok(JoinPlan::AlreadySameGroup));
+        }
+    }
+
+    #[test]
+    fn same_session_disagreement_is_rejected() {
+        let state = snapshot(1, 1, &[A, B]);
+        for other in [
+            snapshot(1, 2, &[A, B]),
+            snapshot(1, 1, &[A, C]),
+            snapshot(1, 0, &[D]),
+        ] {
+            check_join(&state, &other, Err(MembershipError::InconsistentSession));
+        }
+    }
+
+    #[test]
+    fn overlap_takes_precedence_over_merge_and_overflow() {
+        let state = snapshot(1, u64::MAX, &[A, B]);
+        for other in [snapshot(2, 0, &[A]), snapshot(2, 1, &[B, C])] {
+            check_join(&state, &other, Err(MembershipError::OverlappingMembership));
+        }
+    }
+
+    #[test]
+    fn disjoint_groups_cannot_merge() {
+        check_join(
+            &snapshot(1, 1, &[A, B]),
+            &snapshot(2, 1, &[C, D]),
+            Err(MembershipError::UnsupportedMerge),
+        );
+    }
+
+    #[test]
+    fn exhausted_epoch_rejects_candidate() {
+        check_join(
+            &snapshot(1, u64::MAX, &[A, B]),
+            &snapshot(2, 0, &[C]),
+            Err(MembershipError::EpochOverflow),
         );
     }
 }
