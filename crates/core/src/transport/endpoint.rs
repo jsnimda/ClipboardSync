@@ -12,6 +12,7 @@ pub struct Endpoint {
 
 /// A cryptographically authenticated peer. Trust and group admission require separate decisions.
 pub struct Connection {
+    pub(super) local: [u8; 32],
     peer_key: [u8; 32],
     connection: quinn::Connection,
 }
@@ -96,7 +97,7 @@ impl Endpoint {
             .endpoint
             .connect_with(config, addr, "clipsync.invalid")
             .map_err(io::Error::other)?;
-        authenticated(connecting).await
+        authenticated(connecting, self.local).await
     }
 
     pub async fn accept(&self) -> io::Result<Connection> {
@@ -105,7 +106,7 @@ impl Endpoint {
             .accept()
             .await
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "endpoint closed"))?;
-        authenticated(incoming.accept().map_err(io::Error::other)?).await
+        authenticated(incoming.accept().map_err(io::Error::other)?, self.local).await
     }
 
     pub async fn close(&self) {
@@ -114,7 +115,7 @@ impl Endpoint {
     }
 }
 
-async fn authenticated(connecting: quinn::Connecting) -> io::Result<Connection> {
+async fn authenticated(connecting: quinn::Connecting, local: [u8; 32]) -> io::Result<Connection> {
     let connection = connecting.await.map_err(io::Error::other)?;
     let key = connection
         .peer_identity()
@@ -131,6 +132,7 @@ async fn authenticated(connecting: quinn::Connecting) -> io::Result<Connection> 
         ));
     };
     Ok(Connection {
+        local,
         peer_key: key,
         connection,
     })

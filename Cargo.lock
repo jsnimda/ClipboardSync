@@ -148,6 +148,7 @@ dependencies = [
  "rmp-serde",
  "rustls",
  "serde",
+ "sha2",
  "ssh-key",
  "tempfile",
  "tokio",

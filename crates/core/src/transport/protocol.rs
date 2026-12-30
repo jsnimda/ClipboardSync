@@ -4,6 +4,7 @@ use serde::{
     de::{Error, SeqAccess, Visitor},
 };
 use std::fmt;
+use zeroize::Zeroizing;
 
 pub(crate) const PROTOCOL_VERSION: u16 = 1;
 pub(crate) const MAX_CONTROL_PAYLOAD: usize = 64 * 1024;
@@ -13,12 +14,32 @@ const PING: u8 = 2;
 const PONG: u8 = 3;
 const TRUST_STATUS: u8 = 4;
 
-#[derive(Debug, PartialEq, Eq)]
+const COMMITMENT: u8 = 5;
+const REVEAL: u8 = 6;
+
+#[derive(PartialEq, Eq)]
 pub(crate) enum ControlMessage {
     Hello { protocol_version: u16 },
     Ping { request_id: u64 },
     Pong { request_id: u64 },
     TrustStatus(PeerTrust),
+    PairingCommitment([u8; 32]),
+    PairingReveal(Zeroizing<[u8; 32]>),
+}
+
+impl fmt::Debug for ControlMessage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Hello { protocol_version } => {
+                f.debug_tuple("Hello").field(protocol_version).finish()
+            }
+            Self::Ping { request_id } => f.debug_tuple("Ping").field(request_id).finish(),
+            Self::Pong { request_id } => f.debug_tuple("Pong").field(request_id).finish(),
+            Self::TrustStatus(status) => f.debug_tuple("TrustStatus").field(status).finish(),
+            Self::PairingCommitment(_) => f.write_str("PairingCommitment"),
+            Self::PairingReveal(_) => f.write_str("PairingReveal"),
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -51,10 +72,12 @@ impl std::error::Error for ProtocolError {
 }
 
 pub(crate) fn encode(message: &ControlMessage) -> Result<Vec<u8>, ProtocolError> {
-    let wire = match *message {
-        ControlMessage::Hello { protocol_version } => (HELLO, (u64::from(protocol_version),)),
-        ControlMessage::Ping { request_id } => (PING, (request_id,)),
-        ControlMessage::Pong { request_id } => (PONG, (request_id,)),
+    let wire = match message {
+        ControlMessage::Hello { protocol_version } => (HELLO, (u64::from(*protocol_version),)),
+        ControlMessage::Ping { request_id } => (PING, (*request_id,)),
+        ControlMessage::Pong { request_id } => (PONG, (*request_id,)),
+        ControlMessage::PairingCommitment(bytes) => return Ok(binary_payload(COMMITMENT, bytes)),
+        ControlMessage::PairingReveal(bytes) => return Ok(binary_payload(REVEAL, bytes)),
         ControlMessage::TrustStatus(trust) => (
             TRUST_STATUS,
             (match trust {
@@ -68,6 +91,13 @@ pub(crate) fn encode(message: &ControlMessage) -> Result<Vec<u8>, ProtocolError>
         return Err(ProtocolError::InvalidSize);
     }
     Ok(payload)
+}
+
+fn binary_payload(tag: u8, bytes: &[u8; 32]) -> Vec<u8> {
+    let mut payload = Vec::with_capacity(37);
+    payload.extend_from_slice(&[0x92, tag, 0x91, 0xc4, 32]);
+    payload.extend_from_slice(bytes);
+    payload
 }
 
 pub(crate) fn decode(payload: &[u8]) -> Result<ControlMessage, ProtocolError> {
@@ -101,6 +131,16 @@ impl<'de> Deserialize<'de> for ControlMessage {
                 let tag: u8 = seq
                     .next_element()?
                     .ok_or_else(|| Error::missing_field("message type"))?;
+                if matches!(tag, COMMITMENT | REVEAL) {
+                    let Body(Binary(bytes)) = seq
+                        .next_element()?
+                        .ok_or_else(|| Error::missing_field("body"))?;
+                    return Ok(if tag == COMMITMENT {
+                        ControlMessage::PairingCommitment(bytes)
+                    } else {
+                        ControlMessage::PairingReveal(Zeroizing::new(bytes))
+                    });
+                }
                 let Body(value) = seq
                     .next_element()?
                     .ok_or_else(|| Error::missing_field("body"))?;
@@ -123,19 +163,39 @@ impl<'de> Deserialize<'de> for ControlMessage {
     }
 }
 
-struct Body(u64);
-
-impl<'de> Deserialize<'de> for Body {
+struct Binary([u8; 32]);
+impl<'de> Deserialize<'de> for Binary {
     fn deserialize<D: Deserializer<'de>>(decoder: D) -> Result<Self, D::Error> {
-        struct BodyVisitor;
-        impl<'de> Visitor<'de> for BodyVisitor {
-            type Value = Body;
+        struct BinaryVisitor;
+        impl Visitor<'_> for BinaryVisitor {
+            type Value = Binary;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("32 binary bytes")
+            }
+            fn visit_bytes<E: Error>(self, bytes: &[u8]) -> Result<Binary, E> {
+                bytes
+                    .try_into()
+                    .map(Binary)
+                    .map_err(|_| E::invalid_length(bytes.len(), &self))
+            }
+        }
+        decoder.deserialize_any(BinaryVisitor)
+    }
+}
+
+struct Body<T>(T);
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for Body<T> {
+    fn deserialize<D: Deserializer<'de>>(decoder: D) -> Result<Self, D::Error> {
+        struct BodyVisitor<T>(std::marker::PhantomData<T>);
+        impl<'de, T: Deserialize<'de>> Visitor<'de> for BodyVisitor<T> {
+            type Value = Body<T>;
 
             fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
                 f.write_str("a single-element body array")
             }
 
-            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Body, A::Error> {
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Body<T>, A::Error> {
                 if seq.size_hint() != Some(1) {
                     return Err(Error::custom("expected one body field"));
                 }
@@ -144,7 +204,7 @@ impl<'de> Deserialize<'de> for Body {
                     .ok_or_else(|| Error::missing_field("value"))
             }
         }
-        decoder.deserialize_any(BodyVisitor)
+        decoder.deserialize_any(BodyVisitor(std::marker::PhantomData))
     }
 }
 
@@ -329,5 +389,42 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(decode(&payload).unwrap(), message);
+    }
+}
+
+#[test]
+fn pairing_binary_wire_format() {
+    use ControlMessage::*;
+    for (tag, message) in [
+        (5, PairingCommitment([42; 32])),
+        (6, PairingReveal(Zeroizing::new([42; 32]))),
+    ] {
+        let mut bytes = vec![0x92, tag, 0x91, 0xc4, 32];
+        bytes.extend([42; 32]);
+        assert_eq!(encode(&message).unwrap(), bytes);
+        assert_eq!(decode(&bytes).unwrap(), message);
+        bytes.push(0);
+        assert!(decode(&bytes).is_err());
+        for header in [
+            &[0xc4, 31][..],
+            &[0xc4, 33],
+            &[0xd9, 32],
+            &[0xdc, 0, 32],
+            &[0xc6, 255, 255, 255, 255],
+        ] {
+            let mut bad = vec![0x92, tag, 0x91];
+            bad.extend_from_slice(header);
+            bad.extend(vec![
+                42;
+                if header[1] == 33 {
+                    33
+                } else if header[1] == 31 {
+                    31
+                } else {
+                    32
+                }
+            ]);
+            assert!(decode(&bad).is_err());
+        }
     }
 }

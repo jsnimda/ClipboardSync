@@ -5,11 +5,12 @@
 
 use std::io;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use zeroize::Zeroizing;
 
 pub(crate) async fn read_frame<R: AsyncRead + Unpin>(
     reader: &mut R,
     max_size: usize,
-) -> io::Result<Option<Vec<u8>>> {
+) -> io::Result<Option<Zeroizing<Vec<u8>>>> {
     read_frame_with_deadline(reader, max_size, None).await
 }
 
@@ -17,7 +18,7 @@ pub(crate) async fn read_frame_with_deadline<R: AsyncRead + Unpin>(
     reader: &mut R,
     max_size: usize,
     deadline: Option<std::time::Duration>,
-) -> io::Result<Option<Vec<u8>>> {
+) -> io::Result<Option<Zeroizing<Vec<u8>>>> {
     let mut header = [0; 4];
     if reader.read(&mut header[..1]).await? == 0 {
         return Ok(None);
@@ -36,7 +37,7 @@ async fn read_remaining<R: AsyncRead + Unpin>(
     reader: &mut R,
     max_size: usize,
     mut header: [u8; 4],
-) -> io::Result<Vec<u8>> {
+) -> io::Result<Zeroizing<Vec<u8>>> {
     reader.read_exact(&mut header[1..]).await?;
     let len =
         usize::try_from(u32::from_be_bytes(header)).map_err(|_| io::ErrorKind::InvalidData)?;
@@ -47,7 +48,7 @@ async fn read_remaining<R: AsyncRead + Unpin>(
         ));
     }
 
-    let mut payload = vec![0; len];
+    let mut payload = Zeroizing::new(vec![0; len]);
     reader.read_exact(&mut payload).await?;
     Ok(payload)
 }
@@ -93,11 +94,14 @@ mod tests {
 
         let mut reader = wire.as_slice();
         assert_eq!(
-            read_frame(&mut reader, 3).await.unwrap(),
-            Some(vec![0, 255, 128])
+            read_frame(&mut reader, 3).await.unwrap().as_deref(),
+            Some(&vec![0, 255, 128])
         );
-        assert_eq!(read_frame(&mut reader, 3).await.unwrap(), Some(vec![7]));
-        assert_eq!(read_frame(&mut reader, 3).await.unwrap(), None);
+        assert_eq!(
+            read_frame(&mut reader, 3).await.unwrap().as_deref(),
+            Some(&vec![7])
+        );
+        assert_eq!(read_frame(&mut reader, 3).await.unwrap().as_deref(), None);
     }
 
     #[tokio::test]
@@ -109,7 +113,7 @@ mod tests {
                 read_frame(&mut reader, 3)
             );
             sent.unwrap();
-            assert_eq!(received.unwrap().unwrap(), b"abc");
+            assert_eq!(received.unwrap().unwrap().as_slice(), b"abc");
         };
         tokio::time::timeout(std::time::Duration::from_secs(5), transfer)
             .await

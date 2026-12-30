@@ -3,6 +3,7 @@ use super::{
     protocol::{self, ControlMessage as WireMessage, MAX_CONTROL_PAYLOAD, PROTOCOL_VERSION},
 };
 use std::{io, time::Duration};
+use zeroize::Zeroizing;
 
 use super::{CONTROL_FAILED, SHUTDOWN};
 const ESTABLISHMENT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -152,7 +153,118 @@ pub struct TrustExchange {
     remote: PeerTrust,
 }
 
+/// Owns the connection and verified pairing material until dropped.
+/// Dropping the context closes the connection and clears the retained secrets.
+///
+/// The peer's commitment was verified on this authenticated TLS connection.
+/// This does not establish intended-device authentication, mutual user
+/// confirmation, persistent trust, or group admission.
+pub struct PairingContext {
+    _exchange: TrustExchange,
+    _keys: [u8; 64],
+    _binding: Zeroizing<[u8; 32]>,
+    _nonces: [Zeroizing<[u8; 32]>; 2],
+}
+
+fn commitment(role: u8, keys: &[u8; 64], binding: &[u8; 32], nonce: &[u8; 32]) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    hash.update(b"ClipboardSync pairing commitment v1");
+    hash.update([role]);
+    hash.update(keys);
+    hash.update(binding);
+    hash.update(nonce);
+    hash.finalize().into()
+}
+
 impl TrustExchange {
+    /// Consumes this exchange when either endpoint requires pairing.
+    /// Verifies the peer's nonce commitment on the authenticated TLS connection
+    /// within ten seconds. Failure or cancellation closes the connection.
+    ///
+    /// Success transfers ownership to [PairingContext] without authenticating
+    /// the intended device, confirming users, changing trust, or admitting a group member.
+    pub async fn exchange_pairing_nonces(self) -> io::Result<PairingContext> {
+        tokio::time::timeout(Duration::from_secs(10), self.pair())
+            .await
+            .map_err(|error| io::Error::new(io::ErrorKind::TimedOut, error))?
+    }
+
+    async fn pair(mut self) -> io::Result<PairingContext> {
+        if !self.pairing_required() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "pairing unnecessary",
+            ));
+        }
+        let connection = &self.control.owner.0.connection;
+        let local = connection.local;
+        let peer = connection.peer_key();
+        let (role, listener, connector) = match connection.connection().side() {
+            quinn::Side::Server => (0, local, peer),
+            quinn::Side::Client => (1, peer, local),
+        };
+        let mut keys = [0; 64];
+        keys[..32].copy_from_slice(&listener);
+        keys[32..].copy_from_slice(&connector);
+        let mut binding = Zeroizing::new([0; 32]);
+        connection
+            .connection()
+            .export_keying_material(&mut *binding, b"ClipboardSync pairing session v1", &keys)
+            .map_err(|_| io::Error::other("pairing exporter failed"))?;
+        let mut nonce = Zeroizing::new([0; 32]);
+        ssh_key::getrandom::fill(&mut *nonce).map_err(io::Error::other)?;
+        let digest = commitment(role, &keys, &binding, &nonce);
+        let WireMessage::PairingCommitment(remote) = self
+            .control
+            .exchange_frame(WireMessage::PairingCommitment(digest))
+            .await?
+        else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "expected pairing commitment",
+            ));
+        };
+        let WireMessage::PairingReveal(revealed) = self
+            .control
+            .exchange_frame(WireMessage::PairingReveal(nonce.clone()))
+            .await?
+        else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "expected pairing reveal",
+            ));
+        };
+        if commitment(1 - role, &keys, &binding, &revealed) != remote {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "pairing commitment mismatch",
+            ));
+        }
+        if self
+            .control
+            .owner
+            .0
+            .connection
+            .connection()
+            .close_reason()
+            .is_some()
+        {
+            return Err(io::Error::from(io::ErrorKind::BrokenPipe));
+        }
+        let nonces = if role == 0 {
+            [nonce, revealed]
+        } else {
+            [revealed, nonce]
+        };
+        Ok(PairingContext {
+            _exchange: self,
+            _keys: keys,
+            _binding: binding,
+            _nonces: nonces,
+        })
+    }
+
     pub fn local_trust(&self) -> PeerTrust {
         self.control.trust()
     }
@@ -167,41 +279,39 @@ impl TrustExchange {
 }
 
 impl ControlConnection {
+    async fn exchange_frame(&mut self, message: WireMessage) -> io::Result<WireMessage> {
+        let (written, completion) = oneshot::channel();
+        self.enqueue(WriteRequest {
+            message,
+            written: Some(written),
+        })
+        .await?;
+        let response = self
+            .recv_wire()
+            .await?
+            .ok_or_else(|| io::Error::from(io::ErrorKind::UnexpectedEof))?;
+        completion
+            .await
+            .map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe))?;
+        Ok(response)
+    }
+
     /// Consume the control session. Dropping this future or the result closes it.
     pub async fn exchange_trust(self) -> io::Result<TrustExchange> {
         self.exchange_trust_with_timeout(FRAME_TIMEOUT).await
     }
 
     async fn exchange_trust_with_timeout(mut self, timeout: Duration) -> io::Result<TrustExchange> {
-        let remote = tokio::time::timeout(timeout, async {
-            let (written, completion) = oneshot::channel();
-            self.enqueue(WriteRequest {
-                message: WireMessage::TrustStatus(self.trust()),
-                written: Some(written),
-            })
-            .await?;
-            let remote = match self.recv_wire().await? {
-                Some(WireMessage::TrustStatus(trust)) => trust,
-                Some(_) => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "expected trust status",
-                    ));
-                }
-                None => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::UnexpectedEof,
-                        "missing trust status",
-                    ));
-                }
-            };
-            completion
-                .await
-                .map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe))?;
-            Ok(remote)
-        })
-        .await
-        .map_err(|error| io::Error::new(io::ErrorKind::TimedOut, error))??;
+        let message = WireMessage::TrustStatus(self.trust());
+        let response = tokio::time::timeout(timeout, self.exchange_frame(message))
+            .await
+            .map_err(|error| io::Error::new(io::ErrorKind::TimedOut, error))??;
+        let WireMessage::TrustStatus(remote) = response else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "expected trust status",
+            ));
+        };
         Ok(TrustExchange {
             control: self,
             remote,
@@ -312,9 +422,16 @@ async fn writer(
 ) -> io::Result<()> {
     while let Some(WriteRequest { message, written }) = outgoing.recv().await {
         let payload = protocol::encode(&message).map_err(io::Error::other)?;
+        let reveal;
+        let payload = if matches!(message, WireMessage::PairingReveal(_)) {
+            reveal = Zeroizing::new(payload);
+            &*reveal
+        } else {
+            &payload
+        };
         tokio::time::timeout(
             FRAME_TIMEOUT,
-            framing::write_frame(&mut send, &payload, MAX_CONTROL_PAYLOAD),
+            framing::write_frame(&mut send, payload, MAX_CONTROL_PAYLOAD),
         )
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "control frame write timed out"))??;
@@ -440,6 +557,199 @@ mod tests {
             tokio::join!(a.establish_control(), exchange(b.connection.connection()));
         let (send, recv) = streams.unwrap();
         (local.unwrap(), send, recv, b)
+    }
+
+    #[test]
+    fn commitment_vector() {
+        let keys = std::array::from_fn(|i| i as u8);
+        let binding = std::array::from_fn(|i| 64 + i as u8);
+        let nonce = std::array::from_fn(|i| 96 + i as u8);
+        let digest = commitment(0, &keys, &binding, &nonce);
+        assert_eq!(
+            digest,
+            [
+                0x92, 0x96, 0xda, 0x1c, 0x6e, 0xbf, 0x44, 0x87, 0x8d, 0x70, 0x4d, 0x3d, 0x44, 0xa9,
+                0xba, 0x55, 0xbc, 0x21, 0xc4, 0x0f, 0x6c, 0xd4, 0xe3, 0x26, 0xbe, 0x4f, 0x68, 0x4b,
+                0x51, 0x16, 0x5f, 0x6c
+            ]
+        );
+        assert_ne!(digest, commitment(1, &keys, &binding, &nonce));
+        for index in [0, 32] {
+            let mut changed = keys;
+            changed[index] ^= 1;
+            assert_ne!(digest, commitment(0, &changed, &binding, &nonce));
+        }
+        assert_ne!(digest, commitment(0, &keys, &[0; 32], &nonce));
+        assert_ne!(digest, commitment(0, &keys, &binding, &[0; 32]));
+    }
+
+    #[tokio::test]
+    async fn pairing_sessions() {
+        timeout(LIMIT, async {
+            let fixture = setup();
+            let mut previous = None;
+            for trust in [
+                (PeerTrust::Unknown, PeerTrust::Unknown),
+                (PeerTrust::Trusted, PeerTrust::Unknown),
+                (PeerTrust::Trusted, PeerTrust::Trusted),
+            ] {
+                let (a, b) = evaluate_peers(trust, &fixture).await;
+                let (a, b) = tokio::join!(a.establish_control(), b.establish_control());
+                let (a, b) = tokio::join!(a.unwrap().exchange_trust(), b.unwrap().exchange_trust());
+                let (a, b) = (a.unwrap(), b.unwrap());
+                let remote = b.control.owner.0.connection.connection().clone();
+                if !a.pairing_required() {
+                    assert_eq!(
+                        a.exchange_pairing_nonces().await.err().unwrap().kind(),
+                        io::ErrorKind::InvalidInput
+                    );
+                    closed(&remote).await;
+                    continue;
+                }
+                let (a, b) = tokio::join!(a.exchange_pairing_nonces(), b.exchange_pairing_nonces());
+                let (a, b) = (a.unwrap(), b.unwrap());
+                assert!(a._binding == b._binding && a._nonces == b._nonces);
+                assert!(previous != Some(a._binding.clone()));
+                previous = Some(a._binding.clone());
+                drop(a);
+                closed(&remote).await;
+                let other = Storage::open(fixture.0.path().join("server")).unwrap();
+                let identity = Identity::load_or_create(&fixture.1).unwrap();
+                assert_eq!(
+                    TrustStore::open(&other)
+                        .unwrap()
+                        .status(identity.public_key())
+                        .unwrap(),
+                    crate::TrustStatus::Unknown
+                );
+                assert_eq!(
+                    TrustStore::open(&fixture.1)
+                        .unwrap()
+                        .status(fixture.2.public_key())
+                        .unwrap()
+                        == crate::TrustStatus::Trusted,
+                    trust.0 == PeerTrust::Trusted
+                );
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    async fn pending_pairing() -> (
+        tokio::task::JoinHandle<io::Result<PairingContext>>,
+        ControlConnection,
+    ) {
+        let (a, b) = peers((PeerTrust::Unknown, PeerTrust::Unknown)).await;
+        let (a, b) = tokio::join!(a.establish_control(), b.establish_control());
+        let (a, b) = tokio::join!(a.unwrap().exchange_trust(), b.unwrap().exchange_trust());
+        let mut peer = b.unwrap().control;
+        let task = tokio::spawn(a.unwrap().exchange_pairing_nonces());
+        assert!(matches!(
+            peer.recv_wire().await.unwrap(),
+            Some(WireMessage::PairingCommitment(_))
+        ));
+        (task, peer)
+    }
+
+    #[tokio::test]
+    async fn pairing_rejects_invalid_sequences() {
+        timeout(LIMIT, async {
+            for sequence in [vec![6], vec![5, 5], vec![5, 6], vec![2]] {
+                let (task, mut peer) = pending_pairing().await;
+                for (index, tag) in sequence.into_iter().enumerate() {
+                    let message = match tag {
+                        5 => WireMessage::PairingCommitment([0; 32]),
+                        6 => WireMessage::PairingReveal(Zeroizing::new([0; 32])),
+                        _ => WireMessage::Ping { request_id: 0 },
+                    };
+                    peer.enqueue(WriteRequest {
+                        message,
+                        written: None,
+                    })
+                    .await
+                    .unwrap();
+                    if index == 0 && tag == 5 {
+                        assert!(matches!(
+                            peer.recv_wire().await.unwrap(),
+                            Some(WireMessage::PairingReveal(_))
+                        ));
+                    }
+                }
+                assert_eq!(
+                    task.await.unwrap().err().unwrap().kind(),
+                    io::ErrorKind::InvalidData
+                );
+                closed(peer.owner.0.connection.connection()).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn pairing_cancellation_before_remote_commitment() {
+        timeout(LIMIT, async {
+            let (task, mut peer) = pending_pairing().await;
+            task.abort();
+            assert!(task.await.err().unwrap().is_cancelled());
+            closed(peer.owner.0.connection.connection()).await;
+            assert!(peer.recv_wire().await.is_err());
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn pairing_deadline() {
+        let (a, _b) = peers((PeerTrust::Unknown, PeerTrust::Unknown)).await;
+        let (send, mut sink) = tokio::io::duplex(64);
+        let (_source, recv) = tokio::io::duplex(64);
+        let exchange = TrustExchange {
+            control: ControlConnection::start(ControlOwner(a), send, recv),
+            remote: PeerTrust::Unknown,
+        };
+        let connection = exchange.control.owner.0.connection.connection().clone();
+        tokio::time::pause();
+        let task = tokio::spawn(exchange.exchange_pairing_nonces());
+        framing::read_frame(&mut sink, MAX_CONTROL_PAYLOAD)
+            .await
+            .unwrap()
+            .unwrap();
+        tokio::time::advance(Duration::from_secs(10)).await;
+        assert_eq!(
+            task.await.unwrap().err().unwrap().kind(),
+            io::ErrorKind::TimedOut
+        );
+        tokio::time::resume();
+        assert!(connection.close_reason().is_some());
+    }
+
+    #[tokio::test]
+    async fn pairing_frames_end_diagnostic_receive() {
+        timeout(LIMIT, async {
+            for message in [
+                WireMessage::PairingCommitment([0; 32]),
+                WireMessage::PairingReveal(Zeroizing::new([0; 32])),
+            ] {
+                let (mut local, mut send, _, remote) = raw_peer().await;
+                framing::write_frame(
+                    &mut send,
+                    &protocol::encode(&message).unwrap(),
+                    MAX_CONTROL_PAYLOAD,
+                )
+                .await
+                .unwrap();
+                assert_eq!(
+                    local.recv().await.unwrap_err().kind(),
+                    io::ErrorKind::InvalidData
+                );
+                assert_eq!(local.recv().await.unwrap(), None);
+                closed(remote.connection.connection()).await;
+            }
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test]
@@ -572,7 +882,7 @@ mod tests {
             tokio::select! {
                 _ = &mut pending => panic!("premature exchange"),
                 frame = framing::read_frame(&mut recv,MAX_CONTROL_PAYLOAD) => {
-                    assert_eq!(frame.unwrap().unwrap(),[0x92,4,0x91,0]);
+                    assert_eq!(frame.unwrap().unwrap().as_slice(),[0x92,4,0x91,0]);
                 }
             }
             drop(pending);
@@ -889,7 +1199,11 @@ mod tests {
             assert_eq!(rest, [0, 0, 4, 0x92, 2, 0x91, 1]);
             for _ in 0..OUTGOING_CAPACITY {
                 assert_eq!(
-                    framing::read_frame(&mut sink, 32).await.unwrap().unwrap(),
+                    framing::read_frame(&mut sink, 32)
+                        .await
+                        .unwrap()
+                        .unwrap()
+                        .as_slice(),
                     payload
                 );
             }
