@@ -28,7 +28,7 @@ pub enum Action {
     Status(PathBuf),
 }
 
-fn path(arg: &OsString) -> Result<PathBuf, String> {
+pub fn path(arg: &OsString) -> Result<PathBuf, String> {
     if arg.is_empty() || arg.as_encoded_bytes().starts_with(b"-") {
         return Err("expected a key file path".into());
     }
@@ -65,7 +65,7 @@ pub fn parse(args: impl Iterator<Item = OsString>) -> Result<Action, String> {
 
 const LIMIT: usize = 64 * 1024;
 
-fn read_key(path: &Path) -> Result<PublicKey, String> {
+pub fn read_key(path: &Path) -> Result<PublicKey, String> {
     let mut bytes = Vec::new();
     File::open(path)
         .and_then(|file| file.take(LIMIT as u64 + 1).read_to_end(&mut bytes))

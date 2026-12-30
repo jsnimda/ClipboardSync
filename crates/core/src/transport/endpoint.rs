@@ -2,7 +2,7 @@ use super::tls;
 use crate::Identity;
 use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
 use rustls::pki_types::CertificateDer;
-use std::{io, net::SocketAddr, sync::Arc};
+use std::{io, net::SocketAddr, sync::Arc, time::Duration};
 
 pub struct Endpoint {
     endpoint: quinn::Endpoint,
@@ -30,9 +30,23 @@ impl Connection {
     }
 }
 
+#[cfg(not(test))]
+const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+#[cfg(test)]
+pub(super) const IDLE_TIMEOUT: Duration = Duration::from_secs(1);
+
+#[cfg(not(test))]
+const KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(10);
+#[cfg(test)]
+const KEEP_ALIVE_INTERVAL: Duration = Duration::from_millis(250);
+
 fn transport(remote_bidi: u32) -> Arc<quinn::TransportConfig> {
     let mut config = quinn::TransportConfig::default();
     config
+        .max_idle_timeout(Some(
+            IDLE_TIMEOUT.try_into().expect("valid QUIC idle timeout"),
+        ))
+        .keep_alive_interval(Some(KEEP_ALIVE_INTERVAL))
         .max_concurrent_bidi_streams(remote_bidi.into())
         .max_concurrent_uni_streams(0u32.into());
     Arc::new(config)
@@ -95,7 +109,7 @@ impl Endpoint {
     }
 
     pub async fn close(&self) {
-        self.endpoint.close(0u32.into(), b"shutdown");
+        self.endpoint.close(super::SHUTDOWN.into(), b"shutdown");
         self.endpoint.wait_idle().await;
     }
 }
@@ -110,7 +124,7 @@ async fn authenticated(connecting: quinn::Connecting) -> io::Result<Connection> 
             _ => None,
         });
     let Some(key) = key else {
-        connection.close(1u32.into(), b"invalid identity");
+        connection.close(super::INVALID_IDENTITY.into(), b"invalid identity");
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "missing or invalid peer SPKI",

@@ -42,14 +42,14 @@ impl Connection {
             Ok(TrustStatus::Trusted) => PeerTrust::Trusted,
             Ok(TrustStatus::Unknown) => PeerTrust::Unknown,
             Ok(TrustStatus::Revoked) => {
-                self.close(2, b"rejected");
+                self.close(super::PEER_REVOKED, b"rejected");
                 return Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
                     "peer revoked",
                 ));
             }
             Err(error) => {
-                self.close(3, b"rejected");
+                self.close(super::TRUST_FAILED, b"rejected");
                 return Err(error);
             }
         };

@@ -4,7 +4,7 @@ use super::{
 };
 use std::{io, time::Duration};
 
-const CONTROL_CLOSED: u32 = 4;
+use super::{CONTROL_FAILED, SHUTDOWN};
 const ESTABLISHMENT_TIMEOUT: Duration = Duration::from_secs(10);
 
 use tokio::{sync::mpsc, task::JoinHandle};
@@ -53,7 +53,7 @@ pub struct ControlConnection {
 
 impl Drop for ControlConnection {
     fn drop(&mut self) {
-        self.close();
+        self.owner.close(CONTROL_FAILED, b"control closed");
         if let Some(task) = &self.task {
             task.abort();
         }
@@ -64,16 +64,16 @@ impl Drop for ControlConnection {
 struct ControlOwner(EvaluatedConnection);
 
 impl ControlOwner {
-    fn close(&self) {
+    fn close(&self, code: u32, reason: &[u8]) {
         if self.0.connection.connection().close_reason().is_none() {
-            self.0.connection.close(CONTROL_CLOSED, b"control closed");
+            self.0.connection.close(code, reason);
         }
     }
 }
 
 impl Drop for ControlOwner {
     fn drop(&mut self) {
-        self.close();
+        self.close(CONTROL_FAILED, b"control closed");
     }
 }
 
@@ -92,7 +92,7 @@ impl ControlConnection {
     }
 
     /// Drain buffered messages in order, then return a terminal failure once
-    /// or None on local closure. Subsequent calls return None. Cancelling a
+    /// or None on normal closure. Subsequent calls return None. Cancelling a
     /// receive leaves the next message available.
     pub async fn recv(&mut self) -> io::Result<Option<ControlMessage>> {
         if let Some(message) = self.incoming.recv().await {
@@ -108,7 +108,7 @@ impl ControlConnection {
 
     /// Close immediately, abandoning outstanding writes. Safe to repeat.
     pub fn close(&self) {
-        self.owner.close();
+        self.owner.close(SHUTDOWN, b"shutdown");
     }
 
     pub fn peer_key(&self) -> [u8; 32] {
@@ -144,22 +144,22 @@ impl ControlConnection {
         let (reads, incoming) = mpsc::channel(INCOMING_CAPACITY);
         let connection = owner.0.connection.connection().clone();
         let task = tokio::spawn(async move {
+            // Poll streams first so a ready protocol error, reset or EOF
+            // wins over a concurrent close. Only connection loss inherits
+            // Quinn's termination reason.
             let result = tokio::select! {
                 biased;
-                _ = connection.closed() => Ok(()),
                 result = reader(&mut recv, reads) => result,
                 result = writer(&mut send, writes) => result,
+                reason = connection.closed() => return termination(reason),
             };
-            // A stream can observe connection loss during the same poll.
-            // Preserve Quinn's original close reason in that case.
-            match connection.close_reason() {
-                Some(quinn::ConnectionError::LocallyClosed) => Ok(()),
-                Some(error) => Err(error.into()),
-                None => {
-                    connection.close(CONTROL_CLOSED.into(), b"control closed");
-                    result
-                }
+            if let Err(error) = &result
+                && let Some(reason) = connection_loss(error)
+            {
+                return termination(reason);
             }
+            connection.close(CONTROL_FAILED.into(), b"control closed");
+            result
         });
         Self {
             owner,
@@ -167,6 +167,27 @@ impl ControlConnection {
             incoming,
             task: Some(task),
         }
+    }
+}
+
+fn connection_loss(error: &io::Error) -> Option<quinn::ConnectionError> {
+    let source = error.get_ref()?;
+    if let Some(quinn::ReadError::ConnectionLost(reason)) = source.downcast_ref() {
+        return Some(reason.clone());
+    }
+    match source.downcast_ref::<quinn::WriteError>() {
+        Some(quinn::WriteError::ConnectionLost(reason)) => Some(reason.clone()),
+        _ => None,
+    }
+}
+
+fn termination(reason: quinn::ConnectionError) -> io::Result<()> {
+    match reason {
+        quinn::ConnectionError::LocallyClosed => Ok(()),
+        quinn::ConnectionError::ApplicationClosed(close) if close.error_code == SHUTDOWN.into() => {
+            Ok(())
+        }
+        error => Err(error.into()),
     }
 }
 
@@ -260,11 +281,12 @@ async fn receive_hello(recv: &mut quinn::RecvStream) -> io::Result<()> {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use crate::transport::{PEER_REVOKED, TRUST_FAILED};
     use crate::{
         Identity, Storage, TrustStore,
         transport::endpoint::authorization_tests::{pair, setup},
     };
-    use tokio::time::timeout;
+    use tokio::{io::AsyncWriteExt, time::timeout};
 
     const LIMIT: Duration = Duration::from_secs(5);
     const BLOCKED: Duration = Duration::from_millis(100);
@@ -313,6 +335,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn native_keep_alive_preserves_idle_control_connection() {
+        use crate::transport::endpoint::IDLE_TIMEOUT;
+
+        let (mut client, mut server) = timeout(LIMIT, established()).await.unwrap();
+        tokio::time::sleep(IDLE_TIMEOUT * 2).await;
+
+        async fn exchange_ping(sender: &mut ControlConnection, receiver: &mut ControlConnection) {
+            let ping = ControlMessage::Ping { request_id: 1 };
+            let pong = ControlMessage::Pong { request_id: 1 };
+            sender.send(ping).await.unwrap();
+            assert_eq!(receiver.recv().await.unwrap(), Some(ping));
+            receiver.send(pong).await.unwrap();
+            assert_eq!(sender.recv().await.unwrap(), Some(pong));
+        }
+
+        timeout(LIMIT, async {
+            exchange_ping(&mut client, &mut server).await;
+            exchange_ping(&mut server, &mut client).await;
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
     async fn bidirectional_fifo_and_cancelled_receive() {
         timeout(LIMIT, async {
             let (mut a, mut b) = established().await;
@@ -349,13 +395,101 @@ mod tests {
                 _ = &mut pending => panic!("unexpected response"),
                 _ = async { a.close(); a.close(); } => {}
             }
-            assert!(pending.await.is_err());
+            assert_eq!(pending.await.unwrap(), None);
             assert_eq!(a.recv().await.unwrap(), None);
             assert!(
                 a.send(ControlMessage::Ping { request_id: 0 })
                     .await
                     .is_err()
             );
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn shutdown_either_endpoint() {
+        timeout(LIMIT, async {
+            for reverse in [false, true] {
+                let (a, b) = established().await;
+                let (sender, mut receiver) = if reverse { (b, a) } else { (a, b) };
+                sender.close();
+                drop(sender);
+
+                assert_eq!(receiver.recv().await.unwrap(), None);
+                assert_eq!(receiver.recv().await.unwrap(), None);
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn shutdown_drains_buffered_messages() {
+        timeout(LIMIT, async {
+            let (a, b) = peers((PeerTrust::Unknown, PeerTrust::Unknown)).await;
+            let (send, _sink) = tokio::io::duplex(1);
+            let (mut source, recv) = tokio::io::duplex(1);
+            let mut local = ControlConnection::start(ControlOwner(a), send, recv);
+            let ping = ControlMessage::Ping { request_id: 9 };
+            let payload = protocol::encode(&ping.into()).unwrap();
+            framing::write_frame(&mut source, &payload, MAX_CONTROL_PAYLOAD)
+                .await
+                .unwrap();
+            // Reading the next header requires the reader to have queued the ping.
+            source.write_all(&[0, 0]).await.unwrap();
+            b.connection.close(SHUTDOWN, b"shutdown");
+            local.owner.0.connection.connection().closed().await;
+            assert_eq!(local.recv().await.unwrap(), Some(ping));
+            assert_eq!(local.recv().await.unwrap(), None);
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn shutdown_drop_and_rejection_are_errors() {
+        timeout(LIMIT, async {
+            for code in [PEER_REVOKED, TRUST_FAILED, CONTROL_FAILED] {
+                let (mut local, remote) = established().await;
+                if code != CONTROL_FAILED {
+                    remote.owner.0.connection.close(code, b"rejected");
+                }
+                drop(remote);
+                let error = local.recv().await.unwrap_err();
+                let Some(quinn::ConnectionError::ApplicationClosed(close)) =
+                    error.get_ref().and_then(|e| e.downcast_ref())
+                else {
+                    panic!("unexpected error: {error}");
+                };
+                assert_eq!(close.error_code, code.into());
+                assert_eq!(local.recv().await.unwrap(), None);
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn shutdown_ready_stream_failure_survives_close() {
+        timeout(LIMIT, async {
+            for malformed in [false, true] {
+                let (a, _b) = peers((PeerTrust::Unknown, PeerTrust::Unknown)).await;
+                let (send, _sink) = tokio::io::duplex(1);
+                let (mut source, recv) = tokio::io::duplex(8);
+                if malformed {
+                    source.write_all(&[0, 0, 0, 1, 0xc1]).await.unwrap();
+                }
+                drop(source);
+                let mut local = ControlConnection::start(ControlOwner(a), send, recv);
+                local.close();
+                let expected = if malformed {
+                    io::ErrorKind::InvalidData
+                } else {
+                    io::ErrorKind::UnexpectedEof
+                };
+                assert_eq!(local.recv().await.unwrap_err().kind(), expected);
+            }
         })
         .await
         .unwrap();
@@ -519,7 +653,7 @@ mod tests {
                 remote.close_reason()
             );
         };
-        assert_eq!(close.error_code, CONTROL_CLOSED.into());
+        assert_eq!(close.error_code, CONTROL_FAILED.into());
     }
 
     #[tokio::test]
