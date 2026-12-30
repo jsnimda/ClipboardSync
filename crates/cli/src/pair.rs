@@ -236,13 +236,14 @@ async fn workflow(
     }
     let authorized = exchange
         .authorize_pairing(coordinator, async {
-            if remote.is_some() {
-                return PairingAuthorization::Authorize;
-            }
-            match terminal
-                .approve("Allow pairing with this peer? [y/N]: ")
-                .await
-            {
+            let approved = if remote.is_some() {
+                Ok(true)
+            } else {
+                terminal
+                    .approve("Allow pairing with this peer? [y/N]: ")
+                    .await
+            };
+            match approved {
                 Ok(true) => {
                     if let Err(error) = terminal.progress("Waiting for peer authorization...") {
                         terminal.error = Some(error);

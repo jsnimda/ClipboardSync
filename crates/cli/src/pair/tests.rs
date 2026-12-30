@@ -292,7 +292,19 @@ async fn attempt(a: &Storage, b: &Storage, case: Case) {
             usize::from(index == 0 && case != Case::Trusted)
         );
         assert!(!text.contains("Approve pairing?") && !text.contains("Authorize pairing?"));
+        let waiting = "Waiting for peer authorization...";
+        if case == Case::Trusted {
+            assert!(!text.contains(waiting));
+        }
         if success {
+            assert_eq!(
+                text.matches(waiting).count(),
+                usize::from(case != Case::Trusted)
+            );
+            if index == 1 && case != Case::Trusted {
+                assert!(text.find("Remote trust:").unwrap() < text.find(waiting).unwrap());
+                assert!(text.find(waiting).unwrap() < text.find(CODE).unwrap());
+            }
             assert_eq!(
                 text.matches(CODE).count(),
                 usize::from(index == 1 && case != Case::Trusted)
