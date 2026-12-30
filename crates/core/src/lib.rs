@@ -4,4 +4,6 @@ pub mod identity;
 pub use identity::{Identity, IdentityError};
 pub mod trust;
 pub use trust::{ForgetPolicy, TrustError, TrustStatus, TrustStore};
+pub mod group;
 pub mod transport;
+pub use group::{DeviceId, Group, GroupSessionId, MembershipEpoch, MembershipSnapshot};
