@@ -25,18 +25,26 @@ impl Connection {
         self.peer_key
     }
 
-    #[cfg(test)]
-    pub(crate) fn connection(&self) -> &quinn::Connection {
+    pub(super) fn connection(&self) -> &quinn::Connection {
         &self.connection
     }
+}
+
+fn transport(remote_bidi: u32) -> Arc<quinn::TransportConfig> {
+    let mut config = quinn::TransportConfig::default();
+    config
+        .max_concurrent_bidi_streams(remote_bidi.into())
+        .max_concurrent_uni_streams(0u32.into());
+    Arc::new(config)
 }
 
 impl Endpoint {
     pub fn bind(addr: SocketAddr, identity: &Identity) -> io::Result<Self> {
         let (client, server) = tls::configs(identity)?;
         let server = QuicServerConfig::try_from(server).map_err(io::Error::other)?;
-        let endpoint =
-            quinn::Endpoint::server(quinn::ServerConfig::with_crypto(Arc::new(server)), addr)?;
+        let mut config = quinn::ServerConfig::with_crypto(Arc::new(server));
+        config.transport_config(transport(1));
+        let endpoint = quinn::Endpoint::server(config, addr)?;
         Ok(Self {
             endpoint,
             client,
@@ -68,7 +76,8 @@ impl Endpoint {
             .dangerous()
             .set_certificate_verifier(tls::verifier(self.local, expected));
         let crypto = QuicClientConfig::try_from(client).map_err(io::Error::other)?;
-        let config = quinn::ClientConfig::new(Arc::new(crypto));
+        let mut config = quinn::ClientConfig::new(Arc::new(crypto));
+        config.transport_config(transport(0));
         let connecting = self
             .endpoint
             .connect_with(config, addr, "clipsync.invalid")
@@ -131,14 +140,6 @@ mod tests {
         Endpoint::bind("127.0.0.1:0".parse().unwrap(), id).unwrap()
     }
 
-    async fn transfer(from: &Connection, to: &Connection, payload: &[u8]) {
-        let mut send = from.connection().open_uni().await.unwrap();
-        send.write_all(payload).await.unwrap();
-        send.finish().unwrap();
-        let mut recv = to.connection().accept_uni().await.unwrap();
-        assert_eq!(recv.read_to_end(16).await.unwrap(), payload);
-    }
-
     #[tokio::test]
     async fn mutual_authentication() {
         tokio::time::timeout(Duration::from_secs(5), async {
@@ -154,8 +155,14 @@ mod tests {
             let incoming = incoming.unwrap();
             assert_eq!(out.peer_key(), key(&b));
             assert_eq!(incoming.peer_key(), key(&a));
-            transfer(&out, &incoming, b"hello").await;
-            transfer(&incoming, &out, b"reply").await;
+            let (mut send, mut reply) = out.connection().open_bi().await.unwrap();
+            send.write_all(b"hello").await.unwrap();
+            send.finish().unwrap();
+            let (mut response, mut recv) = incoming.connection().accept_bi().await.unwrap();
+            assert_eq!(recv.read_to_end(16).await.unwrap(), b"hello");
+            response.write_all(b"reply").await.unwrap();
+            response.finish().unwrap();
+            assert_eq!(reply.read_to_end(16).await.unwrap(), b"reply");
             tokio::join!(client.close(), server.close());
             assert!(server.accept().await.is_err());
         })
@@ -284,13 +291,13 @@ mod tests {
 }
 
 #[cfg(all(test, unix))]
-mod authorization_tests {
+pub(super) mod authorization_tests {
     use super::*;
     use crate::{Storage, TrustStatus, TrustStore, transport::PeerTrust};
     use std::{fs, time::Duration};
     use tempfile::TempDir;
 
-    fn setup() -> (TempDir, Storage, Identity, Endpoint, Endpoint) {
+    pub(in crate::transport) fn setup() -> (TempDir, Storage, Identity, Endpoint, Endpoint) {
         let dir = tempfile::tempdir().unwrap();
         let storage = Storage::open(dir.path().join("client")).unwrap();
         let client = Identity::load_or_create(&storage).unwrap();
@@ -307,7 +314,10 @@ mod authorization_tests {
         )
     }
 
-    async fn pair(client: &Endpoint, server: &Endpoint) -> (Connection, Connection) {
+    pub(in crate::transport) async fn pair(
+        client: &Endpoint,
+        server: &Endpoint,
+    ) -> (Connection, Connection) {
         let (out, incoming) = tokio::join!(
             client.connect(server.local_addr().unwrap(), None),
             server.accept()

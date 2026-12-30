@@ -1,0 +1,289 @@
+use serde::{
+    Deserialize, Deserializer,
+    de::{Error, SeqAccess, Visitor},
+};
+use std::fmt;
+
+pub(crate) const PROTOCOL_VERSION: u16 = 1;
+pub(crate) const MAX_CONTROL_PAYLOAD: usize = 64 * 1024;
+
+const HELLO: u8 = 1;
+const PING: u8 = 2;
+const PONG: u8 = 3;
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ControlMessage {
+    Hello { protocol_version: u16 },
+    Ping { request_id: u64 },
+    Pong { request_id: u64 },
+}
+
+#[derive(Debug)]
+pub(crate) enum ProtocolError {
+    InvalidSize,
+    Encode(rmp_serde::encode::Error),
+    Decode(rmp_serde::decode::Error),
+    TrailingBytes,
+}
+
+impl fmt::Display for ProtocolError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidSize => f.write_str("invalid control payload size"),
+            Self::Encode(error) => write!(f, "control message encoding failed: {error}"),
+            Self::Decode(error) => write!(f, "control message decoding failed: {error}"),
+            Self::TrailingBytes => f.write_str("trailing control payload bytes"),
+        }
+    }
+}
+
+impl std::error::Error for ProtocolError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Encode(error) => Some(error),
+            Self::Decode(error) => Some(error),
+            _ => None,
+        }
+    }
+}
+
+pub(crate) fn encode(message: &ControlMessage) -> Result<Vec<u8>, ProtocolError> {
+    let wire = match *message {
+        ControlMessage::Hello { protocol_version } => (HELLO, (u64::from(protocol_version),)),
+        ControlMessage::Ping { request_id } => (PING, (request_id,)),
+        ControlMessage::Pong { request_id } => (PONG, (request_id,)),
+    };
+    let payload = rmp_serde::to_vec(&wire).map_err(ProtocolError::Encode)?;
+    if payload.len() > MAX_CONTROL_PAYLOAD {
+        return Err(ProtocolError::InvalidSize);
+    }
+    Ok(payload)
+}
+
+pub(crate) fn decode(payload: &[u8]) -> Result<ControlMessage, ProtocolError> {
+    if payload.is_empty() || payload.len() > MAX_CONTROL_PAYLOAD {
+        return Err(ProtocolError::InvalidSize);
+    }
+    let mut decoder = rmp_serde::Deserializer::new(std::io::Cursor::new(payload));
+    decoder.set_max_depth(3);
+    let message = ControlMessage::deserialize(&mut decoder).map_err(ProtocolError::Decode)?;
+    if decoder.position() != payload.len() as u64 {
+        return Err(ProtocolError::TrailingBytes);
+    }
+    Ok(message)
+}
+
+// deserialize_any keeps binary blobs distinct from arrays in rmp-serde.
+impl<'de> Deserialize<'de> for ControlMessage {
+    fn deserialize<D: Deserializer<'de>>(decoder: D) -> Result<Self, D::Error> {
+        struct MessageVisitor;
+        impl<'de> Visitor<'de> for MessageVisitor {
+            type Value = ControlMessage;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a two-element control message array")
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                if seq.size_hint() != Some(2) {
+                    return Err(Error::custom("expected two message elements"));
+                }
+                let tag: u8 = seq
+                    .next_element()?
+                    .ok_or_else(|| Error::missing_field("message type"))?;
+                let Body(value) = seq
+                    .next_element()?
+                    .ok_or_else(|| Error::missing_field("body"))?;
+                match tag {
+                    HELLO => Ok(ControlMessage::Hello {
+                        protocol_version: u16::try_from(value).map_err(Error::custom)?,
+                    }),
+                    PING => Ok(ControlMessage::Ping { request_id: value }),
+                    PONG => Ok(ControlMessage::Pong { request_id: value }),
+                    _ => Err(Error::custom("unknown control message type")),
+                }
+            }
+        }
+        decoder.deserialize_any(MessageVisitor)
+    }
+}
+
+struct Body(u64);
+
+impl<'de> Deserialize<'de> for Body {
+    fn deserialize<D: Deserializer<'de>>(decoder: D) -> Result<Self, D::Error> {
+        struct BodyVisitor;
+        impl<'de> Visitor<'de> for BodyVisitor {
+            type Value = Body;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a single-element body array")
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Body, A::Error> {
+                if seq.size_hint() != Some(1) {
+                    return Err(Error::custom("expected one body field"));
+                }
+                seq.next_element()?
+                    .map(Body)
+                    .ok_or_else(|| Error::missing_field("value"))
+            }
+        }
+        decoder.deserialize_any(BodyVisitor)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::framing::{read_frame, write_frame};
+    use super::{ControlMessage::*, *};
+
+    const PING_BYTES: [u8; 4] = [0x92, 2, 0x91, 42];
+
+    #[test]
+    fn stable_wire_bytes() {
+        assert_eq!(PROTOCOL_VERSION, 1);
+        for (message, bytes) in [
+            (
+                Hello {
+                    protocol_version: 1,
+                },
+                [0x92, 1, 0x91, 1],
+            ),
+            (Ping { request_id: 42 }, PING_BYTES),
+            (Pong { request_id: 42 }, [0x92, 3, 0x91, 42]),
+        ] {
+            assert_eq!(encode(&message).unwrap(), bytes);
+            assert_eq!(decode(&bytes).unwrap(), message);
+        }
+    }
+
+    #[test]
+    fn integer_boundaries() {
+        for message in [
+            Hello {
+                protocol_version: 0,
+            },
+            Hello {
+                protocol_version: u16::MAX,
+            },
+            Ping { request_id: 0 },
+            Ping {
+                request_id: u64::MAX,
+            },
+            Pong { request_id: 0 },
+            Pong {
+                request_id: u64::MAX,
+            },
+        ] {
+            assert_eq!(decode(&encode(&message).unwrap()).unwrap(), message);
+        }
+    }
+
+    #[test]
+    fn alternative_integer_widths() {
+        assert_eq!(
+            decode(&[0xdc, 0, 2, 0xcd, 0, 2, 0xdc, 0, 1, 0xd1, 0, 42]).unwrap(),
+            Ping { request_id: 42 }
+        );
+        assert_eq!(
+            decode(&[0x92, 0xd0, 1, 0x91, 0xce, 0, 0, 0, 2]).unwrap(),
+            Hello {
+                protocol_version: 2
+            }
+        );
+    }
+
+    fn reject(inputs: &[&[u8]]) {
+        for input in inputs {
+            assert!(decode(input).is_err(), "accepted {input:02x?}");
+        }
+    }
+
+    #[test]
+    fn invalid_identifiers_and_fields() {
+        reject(&[
+            &[0x92, 0, 0x91, 1],
+            &[0x92, 4, 0x91, 1],
+            &[0x92, 0xcd, 1, 2, 0x91, 1],
+            &[0x92, 0xff, 0x91, 1],
+            &[0x92, 1, 0x91, 0xce, 0, 1, 0, 0],
+            &[0x92, 2, 0x91, 0xff],
+            &[0x92, 3, 0x91, 0xd0, 0xff],
+            &[0x92, 0xc3, 0x91, 1],
+            &[0x92, 2, 0x91, 0xc0],
+            &[0x92, 2, 0x91, 0xa1, 1],
+            &[0x92, 2, 0x91, 0xca, 0, 0, 0, 0],
+        ]);
+    }
+
+    #[test]
+    fn invalid_shapes() {
+        reject(&[
+            &[0x90],
+            &[0x91, 2],
+            &[0x93, 2, 0x91, 42, 0],
+            &[0x92, 2, 0x90],
+            &[0x92, 2, 0x92, 42, 0],
+            &[0x92, 2, 42],
+            &[0x81, 2, 0x91, 42],
+            &[0x92, 2, 0x81, 0, 42],
+            &[0xc4, 2, 2, 42],
+            &[0x92, 2, 0xc4, 1, 42],
+            &[0x92, 2, 0xd4, 0, 42],
+        ]);
+    }
+
+    #[test]
+    fn malformed_and_truncated() {
+        reject(&[&[], &[0xc1], &[0x92, 2, 0x91, 0xcf, 0]]);
+        for i in 0..PING_BYTES.len() {
+            assert!(decode(&PING_BYTES[..i]).is_err());
+        }
+    }
+
+    #[test]
+    fn trailing_data() {
+        for suffix in [&[0][..], &PING_BYTES] {
+            assert!(matches!(
+                decode(&[&PING_BYTES[..], suffix].concat()),
+                Err(ProtocolError::TrailingBytes)
+            ));
+        }
+    }
+
+    #[test]
+    fn oversized_payload() {
+        assert!(matches!(
+            decode(&vec![0; MAX_CONTROL_PAYLOAD + 1]),
+            Err(ProtocolError::InvalidSize)
+        ));
+    }
+
+    #[test]
+    fn hostile_collection_lengths_and_depth() {
+        for marker in [0xdd, 0xdf, 0xc6, 0xdb] {
+            let header = [marker, 255, 255, 255, 255];
+            reject(&[&header, &[&[0x92, 2][..], &header].concat()]);
+        }
+        let mut nested = vec![0x91; MAX_CONTROL_PAYLOAD];
+        nested[..2].copy_from_slice(&[0x92, 2]);
+        nested[MAX_CONTROL_PAYLOAD - 1] = 42;
+        assert!(decode(&nested).is_err());
+    }
+
+    #[tokio::test]
+    async fn framed_ping() {
+        let message = Ping { request_id: 42 };
+        let mut wire = Vec::new();
+        write_frame(&mut wire, &encode(&message).unwrap(), MAX_CONTROL_PAYLOAD)
+            .await
+            .unwrap();
+        assert_eq!(wire, [0, 0, 0, 4, 0x92, 2, 0x91, 42]);
+        let payload = read_frame(&mut wire.as_slice(), MAX_CONTROL_PAYLOAD)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(decode(&payload).unwrap(), message);
+    }
+}

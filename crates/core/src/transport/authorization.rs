@@ -12,7 +12,7 @@ pub enum PeerTrust {
 /// Local trust at evaluation time. This grants no group admission, guarantees
 /// no future trust, and says nothing about the remote peer's decision.
 pub struct EvaluatedConnection {
-    connection: Connection,
+    pub(super) connection: Connection,
     trust: PeerTrust,
 }
 
