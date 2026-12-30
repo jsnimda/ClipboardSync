@@ -252,6 +252,116 @@ pub struct ConfirmedPairing {
     _permit: PairingPermit,
 }
 
+/// Local trust was persisted for the authenticated peer. The private control
+/// session retains the validated storage and original permit. Remote persistence
+/// claims, mutual completion and group admission require separate decisions.
+/// Dropping this state closes the connection and starts failure cooldown.
+pub struct LocallyPersistedPairing {
+    _control: ControlConnection,
+    _permit: PairingPermit,
+}
+
+// The caller and blocking worker each hold an Arc to this single permit and
+// connection handle. The caller owns the control session and closes it on
+// cancellation. The worker keeps the slot occupied through the mutation,
+// indefinitely if filesystem work stalls. On failure the last owner closes
+// before permit release, including panic, discarded results and unstarted work.
+// Only a successful join and exclusive ownership allow the caller to extract
+// the permit, disarming guard cleanup for the handoff.
+struct PersistenceGuard {
+    connection: quinn::Connection,
+    permit: Option<PairingPermit>,
+}
+
+impl Drop for PersistenceGuard {
+    fn drop(&mut self) {
+        if self.permit.is_some() {
+            self.connection
+                .close(CONTROL_FAILED.into(), b"control closed");
+        }
+    }
+}
+
+/// Bounds the asynchronous wait only. A blocked filesystem operation can
+/// occupy the coordinator indefinitely.
+const PERSISTENCE_TIMEOUT: Duration = Duration::from_secs(10);
+
+impl ConfirmedPairing {
+    /// Revalidate the authenticated local identity and trust the authenticated
+    /// remote key under the store's mutation lock. Revocation takes precedence.
+    /// Validation is point-in-time: concurrent filesystem replacement, identity
+    /// changes or subsequent revocation can invalidate the result.
+    ///
+    /// Cancellation, disconnect and timeout close the session but cannot stop
+    /// running filesystem work. Even an error can leave an uncertain durable
+    /// outcome. There is no rollback or automatic retry. Asymmetric trust
+    /// requires a new manual connection and full pairing attempt. Existing
+    /// trusted entries make that operation idempotent.
+    pub async fn persist_local_trust(self) -> io::Result<LocallyPersistedPairing> {
+        let evaluated = &self._control.owner.0;
+        let storage = evaluated.storage.clone();
+        let local = evaluated.connection.local;
+        let peer = evaluated.connection.peer_public_key();
+        self.persist(PERSISTENCE_TIMEOUT, move || {
+            crate::Identity::validate_existing(&storage, local)?;
+            crate::TrustStore::open(&storage)
+                .and_then(|mut store| store.trust(&peer))
+                .map(|_| ())
+                .map_err(io::Error::other)
+        })
+        .await
+    }
+
+    async fn persist(
+        self,
+        wait_limit: Duration,
+        operation: impl FnOnce() -> io::Result<()> + Send + 'static,
+    ) -> io::Result<LocallyPersistedPairing> {
+        let Self {
+            _control: control,
+            _permit: permit,
+        } = self;
+        let guard = std::sync::Arc::new(PersistenceGuard {
+            connection: control.owner.0.connection.connection().clone(),
+            permit: Some(permit),
+        });
+        let deadline = Instant::now() + wait_limit;
+        let worker = guard.clone();
+        let task = tokio::task::spawn_blocking(move || {
+            let result = operation();
+            drop(worker);
+            result
+        });
+        tokio::select! {
+            biased;
+            reason = guard.connection.closed() => return Err(reason.into()),
+            _ = tokio::time::sleep_until(deadline) => return Err(io::Error::new(io::ErrorKind::TimedOut, "local trust persistence timed out")),
+            result = task => result.map_err(io::Error::other)??,
+        }
+        let mut guard = std::sync::Arc::try_unwrap(guard)
+            .map_err(|_| io::Error::other("persistence worker still active"))?;
+        // Readiness can change between polling the first two branches and
+        // observing worker completion. Preserve their priority at handoff.
+        if let Some(reason) = guard.connection.close_reason() {
+            return Err(reason.into());
+        }
+        if Instant::now() >= deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "local trust persistence timed out",
+            ));
+        }
+        let permit = guard
+            .permit
+            .take()
+            .ok_or_else(|| io::Error::other("missing persistence permit"))?;
+        Ok(LocallyPersistedPairing {
+            _control: control,
+            _permit: permit,
+        })
+    }
+}
+
 fn normalize_verification_code(input: &str) -> Option<Zeroizing<[u8; 6]>> {
     let mut digits = Zeroizing::new([0; 6]);
     match input.as_bytes() {
@@ -1065,7 +1175,12 @@ mod tests {
     }
 
     async fn verifications() -> (PairingVerification, PairingVerification) {
-        let (a, b) = exchanges().await;
+        verify_exchanges(exchanges().await).await
+    }
+
+    async fn verify_exchanges(
+        (a, b): (TrustExchange, TrustExchange),
+    ) -> (PairingVerification, PairingVerification) {
         let local = PairingCoordinator::new();
         let peer = PairingCoordinator::new();
         let (a, b) = tokio::join!(
@@ -1084,6 +1199,286 @@ mod tests {
 
     async fn submit(input: String) -> PairingDecision {
         PairingDecision::SubmitCode(Zeroizing::new(input))
+    }
+
+    async fn persistence_pair(
+        fixture: &(
+            tempfile::TempDir,
+            Storage,
+            Identity,
+            super::super::Endpoint,
+            super::super::Endpoint,
+        ),
+    ) -> (ConfirmedPairing, ConfirmedPairing) {
+        let (a, b) = evaluate_peers((PeerTrust::Unknown, PeerTrust::Unknown), fixture).await;
+        let (a, b) = tokio::join!(a.establish_control(), b.establish_control());
+        let (a, b) = tokio::join!(a.unwrap().exchange_trust(), b.unwrap().exchange_trust());
+        let (a, b) = verify_exchanges((a.unwrap(), b.unwrap())).await;
+        let display = b.display_code().unwrap();
+        let (a, b) = tokio::join!(
+            a.confirm(submit(display)),
+            b.confirm(async { PairingDecision::Approve })
+        );
+        (a.unwrap(), b.unwrap())
+    }
+
+    #[tokio::test]
+    async fn persistence_local_only_and_idempotent() {
+        let fixture = setup();
+        let local = Identity::load_or_create(&fixture.1).unwrap();
+        let remote = Storage::open(fixture.0.path().join("server")).unwrap();
+        for _ in 0..2 {
+            let (a, b) = timeout(LIMIT, persistence_pair(&fixture)).await.unwrap();
+            let coordinator = a._permit.coordinator();
+            b._control
+                .send(ControlMessage::Ping { request_id: 7 })
+                .await
+                .unwrap();
+            let mut persisted = a.persist_local_trust().await.unwrap();
+            assert!(matches!(
+                timeout(LIMIT, persisted._control.incoming.recv())
+                    .await
+                    .unwrap(),
+                Some(WireMessage::Ping { request_id: 7 })
+            ));
+            assert!(coordinator.occupied());
+            let store = TrustStore::open(&fixture.1).unwrap();
+            assert_eq!(
+                store.status(fixture.2.public_key()).unwrap(),
+                crate::TrustStatus::Trusted
+            );
+            assert_eq!(
+                store.status(local.public_key()).unwrap(),
+                crate::TrustStatus::Unknown
+            );
+            assert_eq!(
+                TrustStore::open(&remote)
+                    .unwrap()
+                    .status(local.public_key())
+                    .unwrap(),
+                crate::TrustStatus::Unknown
+            );
+            drop(persisted);
+            assert!(coordinator.cooling_down());
+            timeout(LIMIT, closed(b._control.owner.0.connection.connection()))
+                .await
+                .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn persistence_rejects_changes() {
+        for change in 0..4 {
+            let fixture = setup();
+            let (a, b) = timeout(LIMIT, persistence_pair(&fixture)).await.unwrap();
+            let coordinator = a._permit.coordinator();
+            let root = fixture.1.root();
+            match change {
+                0 => {
+                    TrustStore::open(&fixture.1)
+                        .unwrap()
+                        .revoke(fixture.2.public_key())
+                        .unwrap();
+                }
+                1 => std::fs::write(root.join("trusted_keys"), "invalid").unwrap(),
+                2 => std::fs::remove_file(root.join("identity")).unwrap(),
+                _ => {
+                    std::fs::rename(
+                        fixture.0.path().join("server/identity"),
+                        root.join("identity"),
+                    )
+                    .unwrap();
+                }
+            }
+            let error = a.persist_local_trust().await.err().unwrap();
+            assert!(coordinator.cooling_down());
+            timeout(LIMIT, closed(b._control.owner.0.connection.connection()))
+                .await
+                .unwrap();
+            if change == 3 {
+                assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+                assert_eq!(
+                    TrustStore::open(&fixture.1)
+                        .unwrap()
+                        .status(fixture.2.public_key())
+                        .unwrap(),
+                    crate::TrustStatus::Unknown
+                );
+            }
+            if change == 0 {
+                assert!(matches!(
+                    error.get_ref().unwrap().downcast_ref::<crate::TrustError>(),
+                    Some(crate::TrustError::Revoked)
+                ));
+                assert_eq!(
+                    TrustStore::open(&fixture.1)
+                        .unwrap()
+                        .status(fixture.2.public_key())
+                        .unwrap(),
+                    crate::TrustStatus::Revoked
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn persistence_expired_success_retains_trust() {
+        let fixture = setup();
+        let (a, b) = timeout(LIMIT, persistence_pair(&fixture)).await.unwrap();
+        let coordinator = a._permit.coordinator();
+        let storage = fixture.1.clone();
+        let key = fixture.2.public_key().clone();
+        let (done, finished) = oneshot::channel();
+        let error = a
+            .persist(Duration::ZERO, move || {
+                TrustStore::open(&storage).unwrap().trust(&key).unwrap();
+                done.send(()).unwrap();
+                Ok(())
+            })
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        timeout(LIMIT, finished).await.unwrap().unwrap();
+        timeout(LIMIT, closed(b._control.owner.0.connection.connection()))
+            .await
+            .unwrap();
+        assert_eq!(
+            TrustStore::open(&fixture.1)
+                .unwrap()
+                .status(fixture.2.public_key())
+                .unwrap(),
+            crate::TrustStatus::Trusted
+        );
+        timeout(LIMIT, async {
+            while coordinator.occupied() {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(coordinator.cooling_down());
+    }
+
+    #[tokio::test]
+    async fn persistence_timeout_and_disconnect_hold_slot() {
+        for disconnect in [false, true] {
+            let fixture = setup();
+            let (a, b) = timeout(LIMIT, persistence_pair(&fixture)).await.unwrap();
+            let coordinator = a._permit.coordinator();
+            let connection = a._control.owner.0.connection.connection().clone();
+            let (started, ready) = oneshot::channel();
+            let (release, wait) = oneshot::channel();
+            let deadline = if disconnect {
+                LIMIT
+            } else {
+                Duration::from_millis(100)
+            };
+            let task = tokio::spawn(a.persist(deadline, move || {
+                started.send(()).unwrap();
+                if wait.blocking_recv().is_err() {
+                    return Ok(());
+                }
+                Ok(())
+            }));
+            timeout(LIMIT, ready).await.unwrap().unwrap();
+            if disconnect {
+                drop(b);
+            }
+            let error = timeout(LIMIT, task).await.unwrap().unwrap().err().unwrap();
+            if !disconnect {
+                assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+            }
+            assert!(connection.close_reason().is_some());
+            assert!(coordinator.occupied());
+            release.send(()).unwrap();
+            timeout(LIMIT, async {
+                while coordinator.occupied() {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            })
+            .await
+            .unwrap();
+            assert!(coordinator.cooling_down());
+        }
+    }
+
+    #[tokio::test]
+    async fn persistence_cancel_and_panic() {
+        for panic in [true, false] {
+            let fixture = setup();
+            let (a, b) = timeout(LIMIT, persistence_pair(&fixture)).await.unwrap();
+            let coordinator = a._permit.coordinator();
+            let connection = a._control.owner.0.connection.connection().clone();
+            let (started, ready) = oneshot::channel();
+            let (release, wait) = oneshot::channel();
+            let storage = fixture.1.clone();
+            let key = fixture.2.public_key().clone();
+            let task = tokio::spawn(a.persist(PERSISTENCE_TIMEOUT, move || {
+                started.send(()).unwrap();
+                if wait.blocking_recv().is_err() {
+                    return Ok(());
+                }
+                assert!(!panic, "worker panic");
+                TrustStore::open(&storage).unwrap().trust(&key).unwrap();
+                Ok(())
+            }));
+            timeout(LIMIT, ready).await.unwrap().unwrap();
+            assert!(coordinator.occupied());
+            if !panic {
+                task.abort();
+                assert!(task.await.err().unwrap().is_cancelled());
+                assert!(connection.close_reason().is_some());
+                assert!(coordinator.occupied());
+                assert_eq!(
+                    coordinator.acquire().err().unwrap().kind(),
+                    io::ErrorKind::WouldBlock
+                );
+                // Finish transport cleanup before controlling the coordinator clock.
+                timeout(LIMIT, closed(b._control.owner.0.connection.connection()))
+                    .await
+                    .unwrap();
+                drop(b);
+                tokio::time::pause();
+                tokio::time::advance(Duration::from_secs(30)).await;
+                assert!(coordinator.occupied());
+                assert!(coordinator.acquire().is_err());
+                release.send(()).unwrap();
+                // Keep virtual time fixed while the real blocking worker exits.
+                let limit = std::time::Instant::now() + LIMIT;
+                while coordinator.occupied() {
+                    assert!(std::time::Instant::now() < limit);
+                    tokio::task::yield_now().await;
+                }
+                assert!(coordinator.cooling_down());
+                tokio::time::advance(Duration::from_secs(10) - Duration::from_millis(1)).await;
+                assert!(coordinator.acquire().is_err());
+                tokio::time::advance(Duration::from_millis(1)).await;
+                assert!(coordinator.acquire().is_ok());
+                assert_eq!(
+                    TrustStore::open(&fixture.1)
+                        .unwrap()
+                        .status(fixture.2.public_key())
+                        .unwrap(),
+                    crate::TrustStatus::Trusted
+                );
+            } else {
+                release.send(()).unwrap();
+                let error = timeout(LIMIT, task).await.unwrap().unwrap().err().unwrap();
+                assert!(
+                    error
+                        .get_ref()
+                        .unwrap()
+                        .downcast_ref::<tokio::task::JoinError>()
+                        .unwrap()
+                        .is_panic()
+                );
+                assert!(coordinator.cooling_down());
+                timeout(LIMIT, closed(b._control.owner.0.connection.connection()))
+                    .await
+                    .unwrap();
+            }
+        }
     }
 
     #[test]
@@ -1676,6 +2071,7 @@ mod tests {
                         closed(&remote).await;
                     }
                     _ => {
+                        // Keep the peer connected so only the decision deadline expires.
                         tokio::time::pause();
                         let error = a
                             .authorize_with_timeout(&coordinator, decision, Duration::from_secs(1))

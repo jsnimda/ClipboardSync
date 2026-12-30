@@ -1,5 +1,5 @@
 use super::Connection;
-use crate::{Storage, TrustStatus, TrustStore};
+use crate::{Identity, Storage, TrustStatus, TrustStore};
 use ssh_key::{PublicKey, public::Ed25519PublicKey};
 use std::io;
 
@@ -13,6 +13,7 @@ pub enum PeerTrust {
 /// no future trust, and says nothing about the remote peer's decision.
 pub struct EvaluatedConnection {
     pub(super) connection: Connection,
+    pub(super) storage: Storage,
     trust: PeerTrust,
 }
 
@@ -27,16 +28,28 @@ impl EvaluatedConnection {
 }
 
 impl Connection {
+    pub(super) fn peer_public_key(&self) -> PublicKey {
+        PublicKey::from(Ed25519PublicKey(self.peer_key()))
+    }
+
+    /// Requires an existing private identity matching the authenticated local key.
     /// Consume an authenticated connection and evaluate a fresh local snapshot.
     pub async fn evaluate(self, storage: &Storage) -> io::Result<EvaluatedConnection> {
-        let key = PublicKey::from(Ed25519PublicKey(self.peer_key()));
+        let key = self.peer_public_key();
+        let local = self.local;
         let storage = storage.clone();
         // Only the future owns the connection. Cancellation drops the last
         // Quinn handle even if the blocking read continues.
-        let result = tokio::task::spawn_blocking(move || TrustStore::open(&storage)?.status(&key))
-            .await
-            .map_err(io::Error::other)
-            .and_then(|status| status.map_err(io::Error::other));
+        let context = storage.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            Identity::validate_existing(&context, local)?;
+            TrustStore::open(&context)
+                .and_then(|store| store.status(&key))
+                .map_err(io::Error::other)
+        })
+        .await
+        .map_err(io::Error::other)
+        .and_then(|result| result);
 
         let trust = match result {
             Ok(TrustStatus::Trusted) => PeerTrust::Trusted,
@@ -55,6 +68,7 @@ impl Connection {
         };
         Ok(EvaluatedConnection {
             connection: self,
+            storage,
             trust,
         })
     }

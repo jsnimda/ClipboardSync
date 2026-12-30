@@ -65,6 +65,26 @@ impl Identity {
         }
     }
 
+    pub(crate) fn validate_existing(storage: &Storage, local: [u8; 32]) -> io::Result<()> {
+        #[cfg(unix)]
+        {
+            let _directory = storage.open_validated_root()?;
+            let identity = unix::existing(storage).map_err(io::Error::other)?;
+            if identity.ed25519().map_err(io::Error::other)?.public.0 != local {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "storage identity mismatch",
+                ));
+            }
+            Ok(())
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (storage, local);
+            Err(io::Error::other(IdentityError::UnsupportedPlatform))
+        }
+    }
+
     pub fn public_key(&self) -> &PublicKey {
         self.0.public_key()
     }
@@ -151,6 +171,12 @@ mod unix {
         file.write_all(data)?;
         file.as_file().sync_all()?;
         Ok(file)
+    }
+
+    pub(super) fn existing(storage: &Storage) -> Result<Identity, IdentityError> {
+        let file =
+            open(&storage.root().join("identity"))?.ok_or(IdentityError::MissingPrivateKey)?;
+        read_private(file)
     }
 
     pub(super) fn load(storage: &Storage) -> Result<Identity, IdentityError> {

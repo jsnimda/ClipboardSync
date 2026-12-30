@@ -342,6 +342,46 @@ pub(super) mod authorization_tests {
     }
 
     #[tokio::test]
+    async fn authorization_requires_existing_matching_private_identity() {
+        let (dir, storage, server, client, listener) = setup();
+        let other = Storage::open(dir.path().join("server")).unwrap();
+        let empty = Storage::open(dir.path().join("empty")).unwrap();
+        let (out, incoming) = pair(&client, &listener).await;
+        assert!(out.evaluate(&storage).await.is_ok());
+        drop(incoming);
+        let private = other.root().join("identity");
+        let before = fs::read(&private).unwrap();
+        let public = other.root().join("identity.pub");
+        let substituted = fs::read(storage.root().join("identity.pub")).unwrap();
+        fs::write(&public, &substituted).unwrap();
+        for target in [&other, &empty] {
+            let (out, incoming) = pair(&client, &listener).await;
+            identity_rejected(out, incoming, target).await;
+        }
+        assert!(fs::read(private).unwrap() == before);
+        assert_eq!(fs::read(public).unwrap(), substituted);
+        assert!(!empty.root().join("identity").exists());
+        assert!(!empty.root().join("trust.lock").exists());
+        assert!(!other.root().join("trust.lock").exists());
+        let private = storage.root().join("identity");
+        fs::remove_file(&private).unwrap();
+        let (out, incoming) = pair(&client, &listener).await;
+        identity_rejected(out, incoming, &storage).await;
+        assert!(!private.exists());
+        fs::write(&private, b"invalid").unwrap();
+        let (out, incoming) = pair(&client, &listener).await;
+        identity_rejected(out, incoming, &storage).await;
+        assert_eq!(fs::read(private).unwrap(), b"invalid");
+        assert_eq!(
+            TrustStore::open(&other)
+                .unwrap()
+                .status(server.public_key())
+                .unwrap(),
+            TrustStatus::Unknown
+        );
+    }
+
+    #[tokio::test]
     async fn evaluates_both_directions_and_observes_changes() {
         tokio::time::timeout(Duration::from_secs(5), async {
             let (_dir, storage, server, client, listener) = setup();
@@ -409,6 +449,15 @@ pub(super) mod authorization_tests {
         .unwrap();
     }
 
+    async fn identity_rejected(local: Connection, remote: Connection, storage: &Storage) {
+        let error = local.evaluate(storage).await.err().unwrap();
+        assert!(
+            error.kind() == io::ErrorKind::PermissionDenied
+                || error.get_ref().unwrap().is::<crate::IdentityError>()
+        );
+        assert_rejected(remote, 3).await;
+    }
+
     async fn rejected(local: Connection, remote: Connection, storage: &Storage, code: u32) {
         let error = local.evaluate(storage).await.err().unwrap();
         if code == 2 {
@@ -416,6 +465,10 @@ pub(super) mod authorization_tests {
         } else {
             assert!(error.get_ref().unwrap().is::<crate::TrustError>());
         }
+        assert_rejected(remote, code).await;
+    }
+
+    async fn assert_rejected(remote: Connection, code: u32) {
         let quinn::ConnectionError::ApplicationClosed(close) = remote.connection().closed().await
         else {
             panic!("expected application close");

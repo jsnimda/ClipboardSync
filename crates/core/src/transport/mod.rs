@@ -1,7 +1,8 @@
 mod control;
 pub use control::{
-    AuthorizedPairing, ConfirmedPairing, ControlConnection, ControlMessage, PairingAuthorization,
-    PairingContext, PairingDecision, PairingVerification, TrustExchange,
+    AuthorizedPairing, ConfirmedPairing, ControlConnection, ControlMessage,
+    LocallyPersistedPairing, PairingAuthorization, PairingContext, PairingDecision,
+    PairingVerification, TrustExchange,
 };
 mod authorization;
 mod endpoint;
