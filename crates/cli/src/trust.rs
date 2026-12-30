@@ -1,4 +1,4 @@
-use clipsync_core::{Identity, Storage, TrustStore};
+use clipsync_core::{ForgetPolicy, Identity, Storage, TrustError, TrustStore};
 use ssh_key::{Fingerprint, HashAlg, PublicKey};
 use std::{
     ffi::OsString,
@@ -12,9 +12,15 @@ const HELP: &str = "Usage:
   clipsync trust add <key-file>
   clipsync trust revoke <fingerprint>
   clipsync trust revoke --key-file <key-file>
+  clipsync trust forget <fingerprint> [--revoked]
+  clipsync trust forget --key-file <key-file> [--revoked]
   clipsync trust restore <fingerprint>
   clipsync trust status <key-file>
   clipsync trust -h | --help
+
+Revoke blocks a peer. Forget removes trust and leaves the peer unknown.
+Use a complete SHA256 OpenSSH fingerprint or an Ed25519 public key file.
+--revoked also permits explicitly clearing revocation.
 ";
 
 #[derive(Debug, PartialEq)]
@@ -25,7 +31,14 @@ pub enum Action {
     RevokeFile(PathBuf),
     Revoke(Fingerprint),
     Restore(Fingerprint),
+    Forget(Selector, ForgetPolicy),
     Status(PathBuf),
+}
+
+#[derive(Debug, PartialEq)]
+pub enum Selector {
+    Fingerprint(Fingerprint),
+    File(PathBuf),
 }
 
 pub fn path(arg: &OsString) -> Result<PathBuf, String> {
@@ -58,6 +71,18 @@ pub fn parse(args: impl Iterator<Item = OsString>) -> Result<Action, String> {
             Ok(Action::RevokeFile(path(file)?))
         }
         [cmd, fp] if cmd == "revoke" => Ok(Action::Revoke(fingerprint(fp)?)),
+        [cmd, rest @ ..] if cmd == "forget" => {
+            let (selector, policy) = match rest {
+                [args @ .., flag] if flag == "--revoked" => (args, ForgetPolicy::IncludeRevoked),
+                args => (args, ForgetPolicy::TrustedOnly),
+            };
+            let peer = match selector {
+                [fp] => Selector::Fingerprint(fingerprint(fp)?),
+                [option, file] if option == "--key-file" => Selector::File(path(file)?),
+                _ => return Err("expected one fingerprint or --key-file <key-file>".into()),
+            };
+            Ok(Action::Forget(peer, policy))
+        }
         [cmd, fp] if cmd == "restore" => Ok(Action::Restore(fingerprint(fp)?)),
         _ => Err("invalid trust command or arguments".into()),
     }
@@ -94,23 +119,31 @@ pub fn read_key(path: &Path) -> Result<PublicKey, String> {
 fn resolve<'a>(
     keys: impl Iterator<Item = &'a PublicKey>,
     fp: Fingerprint,
+    allow_overlap: bool,
 ) -> Result<&'a PublicKey, String> {
     let mut matches = keys.filter(|key| key.fingerprint(HashAlg::Sha256) == fp);
     let key = matches.next().ok_or("unknown fingerprint")?;
-    if matches.next().is_some() {
+    if matches.any(|other| !allow_overlap || other.key_data() != key.key_data()) {
         return Err("ambiguous fingerprint".into());
     }
     Ok(key)
 }
 
 pub fn run(action: Action) -> Result<(), String> {
-    let mut output = io::stdout().lock();
+    run_with(action, Storage::open_default, io::stdout().lock())
+}
+
+fn run_with(
+    action: Action,
+    open: impl FnOnce() -> io::Result<Storage>,
+    mut output: impl Write,
+) -> Result<(), String> {
     if action == Action::Help {
         return output
             .write_all(HELP.as_bytes())
             .map_err(|err| err.to_string());
     }
-    let storage = Storage::open_default().map_err(|err| format!("cannot open storage: {err}"))?;
+    let storage = open().map_err(|err| format!("cannot open storage: {err}"))?;
     let result = execute(&storage, action)?;
     writeln!(output, "{result}").map_err(|err| format!("cannot write output: {err}"))
 }
@@ -156,8 +189,12 @@ fn execute(storage: &Storage, action: Action) -> Result<String, String> {
                 return Ok(lines.join("\n"));
             }
             Action::Add(file) | Action::RevokeFile(file) | Action::Status(file) => read_key(file)?,
-            Action::Revoke(fp) => resolve(trusted.chain(revoked), *fp)?.clone(),
-            Action::Restore(fp) => resolve(revoked, *fp)?.clone(),
+            Action::Forget(Selector::File(file), _) => read_key(file)?,
+            Action::Forget(Selector::Fingerprint(fp), _) => {
+                resolve(trusted.chain(revoked), *fp, true)?.clone()
+            }
+            Action::Revoke(fp) => resolve(trusted.chain(revoked), *fp, false)?.clone(),
+            Action::Restore(fp) => resolve(revoked, *fp, false)?.clone(),
         }
     };
     let fp = key.fingerprint(HashAlg::Sha256);
@@ -170,6 +207,16 @@ fn execute(storage: &Storage, action: Action) -> Result<String, String> {
         return Err("cannot change trust for the local identity".into());
     }
     let message = match action {
+        Action::Forget(_, policy) => {
+            return match store.forget(&key, policy) {
+                Ok(true) => Ok(format!("Forgot peer {fp}")),
+                Ok(false) => Ok(format!("Peer {fp} is already unknown.")),
+                Err(TrustError::RevokedForgetRequiresConsent) => {
+                    Err("use --revoked to explicitly clear revocation for this peer".into())
+                }
+                Err(err) => Err(err.to_string()),
+            };
+        }
         Action::Add(_) => store.trust(&key).map(|changed| {
             if changed {
                 "Trusted"
@@ -211,6 +258,10 @@ mod tests {
         for args in [
             &["-h"][..],
             &["--help"],
+            &["forget", &fp],
+            &["forget", &fp, "--revoked"],
+            &["forget", "--key-file", "key"],
+            &["forget", "--key-file", "key", "--revoked"],
             &["list"],
             &["list", "--revoked"],
             &["add", "key"],
@@ -226,6 +277,16 @@ mod tests {
         }
         for args in [
             &[][..],
+            &["forget"],
+            &["forget", "--revoked"],
+            &["forget", "--key-file"],
+            &["forget", "--key-file", "--revoked"],
+            &["forget", &fp, "--key-file", "key"],
+            &["forget", "--key-file", "key", &fp],
+            &["forget", &fp, "--revoked", "--revoked"],
+            &["forget", &fp, "--bad"],
+            &["forget", &fp[..fp.len() - 1]],
+            &["forget", &Fingerprint::Sha512([0; 64]).to_string()],
             &["unknown"],
             &["list", "--bad"],
             &["add"],
@@ -278,6 +339,15 @@ mod tests {
         ] {
             fs::write(&file, bad).unwrap();
             assert!(read_key(&file).is_err());
+            let storage = Storage::open(dir.path().join("data")).unwrap();
+            assert!(
+                execute(
+                    &storage,
+                    Action::Forget(Selector::File(file.clone()), ForgetPolicy::TrustedOnly)
+                )
+                .is_err()
+            );
+            assert!(!storage.root().join("identity").exists());
         }
         let mut long = line;
         long.push_str(&"x".repeat(LIMIT - long.len()));
@@ -287,7 +357,7 @@ mod tests {
         fs::write(&file, long).unwrap();
         assert!(read_key(&file).unwrap_err().contains("64 KiB"));
         let fp = key.fingerprint(HashAlg::Sha256);
-        assert!(resolve([&key, &key].into_iter(), fp).is_err());
+        assert!(resolve([&key, &key].into_iter(), fp, false).is_err());
     }
 
     #[cfg(unix)]
@@ -336,8 +406,109 @@ mod tests {
             .revoke(&renamed)
             .unwrap();
         assert!(run(Action::Restore(local.fingerprint())).is_err());
+        for selector in [
+            Selector::File(file.clone()),
+            Selector::Fingerprint(local.fingerprint()),
+        ] {
+            assert!(
+                run(Action::Forget(selector, ForgetPolicy::IncludeRevoked))
+                    .unwrap_err()
+                    .contains("local identity")
+            );
+        }
         fs::write(storage.root().join("trusted_keys"), "invalid").unwrap();
         assert!(run(Action::Status(file)).is_err());
         assert!(run(Action::List { revoked: true }).is_err());
+    }
+
+    #[test]
+    fn forget_help_and_invalid_arguments_skip_storage() {
+        let mut output = Vec::new();
+        let action = parse(["--help".into()].into_iter()).unwrap();
+        run_with(action, || panic!("unexpected storage access"), &mut output).unwrap();
+        assert_eq!(output, HELP.as_bytes());
+        for text in [
+            "forget <fingerprint>",
+            "forget --key-file <key-file>",
+            "--revoked",
+            "Revoke blocks",
+        ] {
+            assert!(HELP.contains(text));
+        }
+        assert!(command(&["forget", "--bad"]).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn forget_trusted_and_unknown() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Storage::open(dir.path().join("data")).unwrap();
+        let file = dir.path().join("peer");
+        let key = PublicKey::new(Ed25519PublicKey([4; 32]).into(), "desk");
+        fs::write(&file, key.to_openssh().unwrap()).unwrap();
+        let fp = key.fingerprint(HashAlg::Sha256);
+        let run = |selector, policy| execute(&storage, Action::Forget(selector, policy));
+        use ForgetPolicy::*;
+        assert_eq!(
+            run(Selector::File(file.clone()), TrustedOnly).unwrap(),
+            format!("Peer {fp} is already unknown.")
+        );
+        assert_eq!(
+            run(Selector::Fingerprint(fp), TrustedOnly).unwrap_err(),
+            "unknown fingerprint"
+        );
+        for (selector, policy) in [
+            (Selector::Fingerprint(fp), TrustedOnly),
+            (Selector::File(file.clone()), TrustedOnly),
+            (Selector::Fingerprint(fp), IncludeRevoked),
+        ] {
+            execute(&storage, Action::Add(file.clone())).unwrap();
+            assert_eq!(run(selector, policy).unwrap(), format!("Forgot peer {fp}"));
+            assert_eq!(
+                TrustStore::open(&storage).unwrap().status(&key).unwrap(),
+                clipsync_core::TrustStatus::Unknown
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn forget_revoked_and_overlap() {
+        use clipsync_core::TrustStatus;
+        for overlap in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let storage = Storage::open(dir.path().join("data")).unwrap();
+            let key = PublicKey::new(Ed25519PublicKey([5; 32]).into(), "desk");
+            let other = PublicKey::new(Ed25519PublicKey([6; 32]).into(), "other");
+            let mut store = TrustStore::open(&storage).unwrap();
+            store.trust(&other).unwrap();
+            store.revoke(&key).unwrap();
+            if overlap {
+                let alias = PublicKey::new(key.key_data().clone(), "alias");
+                let mut file = File::options()
+                    .append(true)
+                    .open(storage.root().join("trusted_keys"))
+                    .unwrap();
+                writeln!(file, "{}", alias.to_openssh().unwrap()).unwrap();
+            }
+            let fp = key.fingerprint(HashAlg::Sha256);
+            let run = |policy| execute(&storage, Action::Forget(Selector::Fingerprint(fp), policy));
+            assert!(
+                run(ForgetPolicy::TrustedOnly)
+                    .unwrap_err()
+                    .contains("--revoked")
+            );
+            assert_eq!(
+                TrustStore::open(&storage).unwrap().status(&key).unwrap(),
+                TrustStatus::Revoked
+            );
+            assert_eq!(
+                run(ForgetPolicy::IncludeRevoked).unwrap(),
+                format!("Forgot peer {fp}")
+            );
+            let reopened = TrustStore::open(&storage).unwrap();
+            assert_eq!(reopened.status(&key).unwrap(), TrustStatus::Unknown);
+            assert_eq!(reopened.status(&other).unwrap(), TrustStatus::Trusted);
+        }
     }
 }
