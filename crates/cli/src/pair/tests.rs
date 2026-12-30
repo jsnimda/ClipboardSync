@@ -68,15 +68,21 @@ fn lines() {
 }
 
 #[derive(Clone, Default)]
-struct Output(Rc<RefCell<String>>);
+struct Output(Rc<RefCell<String>>, Option<Case>);
 impl Write for Output {
     fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        if self.1 == Some(Case::WriteFailure) && data.starts_with(b"Verification code:") {
+            return Err(io::Error::other("code write failed"));
+        }
         self.0
             .borrow_mut()
             .push_str(std::str::from_utf8(data).unwrap());
         Ok(data.len())
     }
     fn flush(&mut self) -> io::Result<()> {
+        if self.1 == Some(Case::FlushFailure) && self.0.borrow().contains("Verification code:") {
+            return Err(io::Error::other("code flush failed"));
+        }
         Ok(())
     }
 }
@@ -129,8 +135,7 @@ impl Driver {
     }
 }
 
-const AUTH: &str = "Authorize pairing? [y/N]: ";
-const FINAL: &str = "Approve pairing? [y/N]: ";
+const AUTH: &str = "Allow pairing with this peer? [y/N]: ";
 const CODE: &str = "Enter verification code: ";
 
 #[tokio::test]
@@ -165,19 +170,19 @@ enum Case {
     Reject,
     Wrong,
     Malformed,
-    Deny,
+    WriteFailure,
+    FlushFailure,
     Cancel,
     Eof,
     CodeCancel,
     CodeEof,
-    ApprovalEof,
+    Disconnect,
 }
 
-async fn drive(mut left: Driver, mut right: Driver, case: Case) {
+async fn drive(mut left: Driver, mut right: Driver, case: Case, server: &Endpoint) {
     if case == Case::Trusted {
         return;
     }
-    let mut pending = right.prompt(AUTH).await;
     match case {
         Case::Reject => left.answer(AUTH, "no").await,
         Case::Cancel => {
@@ -188,23 +193,22 @@ async fn drive(mut left: Driver, mut right: Driver, case: Case) {
         Case::Eof => left.prompt(AUTH).await.send(Err(cancelled())).unwrap(),
         _ => {
             left.answer(AUTH, "Y").await;
-            pending.send(Ok(Zeroizing::new("yes".into()))).unwrap();
-            let mut approval = left.prompt(FINAL).await;
+            if matches!(case, Case::WriteFailure | Case::FlushFailure) {
+                return;
+            }
             let mut entry = right.prompt(CODE).await;
             match case {
                 Case::CodeCancel => {
                     right.interrupt.send(()).unwrap();
                     entry.closed().await;
-                    approval.closed().await;
                     return;
                 }
                 Case::CodeEof => {
                     entry.send(Err(cancelled())).unwrap();
-                    approval.closed().await;
                     return;
                 }
-                Case::ApprovalEof => {
-                    approval.send(Err(cancelled())).unwrap();
+                Case::Disconnect => {
+                    server.close().await;
                     entry.closed().await;
                     return;
                 }
@@ -231,20 +235,8 @@ async fn drive(mut left: Driver, mut right: Driver, case: Case) {
                 _ => code,
             };
             entry.send(Ok(Zeroizing::new(submission))).unwrap();
-            if matches!(case, Case::Wrong | Case::Malformed) {
-                // Leave final approval pending until the peer rejects the code.
-                approval.closed().await;
-                return;
-            }
-            approval
-                .send(Ok(Zeroizing::new(
-                    if case == Case::Deny { "no" } else { "yes" }.into(),
-                )))
-                .unwrap();
-            return;
         }
     }
-    pending.closed().await;
 }
 
 async fn attempt(a: &Storage, b: &Storage, case: Case) {
@@ -257,8 +249,9 @@ async fn attempt(a: &Storage, b: &Storage, case: Case) {
         server.local_addr().unwrap(),
         Some(id_a.public_key().key_data().ed25519().unwrap().0),
     ));
-    let (left, driver_a, signal_a) = terminal();
+    let (mut left, driver_a, signal_a) = terminal();
     let (right, driver_b, signal_b) = terminal();
+    left.output.1 = Some(case);
     let outputs = [driver_a.output.clone(), driver_b.output.clone()];
     let (a_result, b_result, ()) = tokio::time::timeout(Duration::from_secs(10), async {
         tokio::join!(
@@ -272,28 +265,45 @@ async fn attempt(a: &Storage, b: &Storage, case: Case) {
                 client.close().await;
                 result
             },
-            drive(driver_a, driver_b, case)
+            drive(driver_a, driver_b, case, &server)
         )
     })
     .await
     .unwrap();
     let success = matches!(case, Case::Success | Case::Trusted | Case::Asymmetric);
-    for (result, output) in [a_result, b_result].into_iter().zip(outputs) {
+    if matches!(case, Case::WriteFailure | Case::FlushFailure) {
+        assert!(
+            a_result
+                .as_ref()
+                .unwrap_err()
+                .to_string()
+                .starts_with("code ")
+        );
+    }
+    for (index, (result, output)) in [a_result, b_result].into_iter().zip(outputs).enumerate() {
         assert_eq!(result.is_ok(), success, "{result:?}");
         let text = output.0.borrow();
         assert_eq!(
             text.contains("Pairing successful."),
             success && case != Case::Trusted
         );
-        assert!(!text.contains("Verification code:") || text.contains(FINAL));
-        assert!(!text.contains(CODE) || !text.contains("Verification code:"));
-        assert_eq!(text.contains(AUTH), case != Case::Trusted);
+        assert_eq!(
+            text.matches(AUTH).count(),
+            usize::from(index == 0 && case != Case::Trusted)
+        );
+        assert!(!text.contains("Approve pairing?") && !text.contains("Authorize pairing?"));
+        if success {
+            assert_eq!(
+                text.matches(CODE).count(),
+                usize::from(index == 1 && case != Case::Trusted)
+            );
+        }
         assert_eq!(
             text.contains("already mutually trusted"),
             case == Case::Trusted
         );
         if case == Case::Trusted {
-            assert!(!text.contains(CODE) && !text.contains(FINAL));
+            assert!(!text.contains(CODE));
         }
     }
     for (storage, peer) in [(a, id_b.public_key()), (b, id_a.public_key())] {
@@ -354,7 +364,8 @@ async fn failures() {
         Case::Eof,
         Case::Wrong,
         Case::Malformed,
-        Case::Deny,
+        Case::WriteFailure,
+        Case::FlushFailure,
     ] {
         let (_dir, a, b) = stores();
         attempt(&a, &b, case).await;
@@ -363,7 +374,7 @@ async fn failures() {
 
 #[tokio::test]
 async fn interrupted_verification() {
-    for case in [Case::CodeCancel, Case::CodeEof, Case::ApprovalEof] {
+    for case in [Case::CodeCancel, Case::CodeEof, Case::Disconnect] {
         let (_dir, a, b) = stores();
         attempt(&a, &b, case).await;
     }

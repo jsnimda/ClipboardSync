@@ -48,8 +48,7 @@ const HELP: &str = "Usage:
   clipsync pair -h | --help
 
 Use an IPv4 or bracketed IPv6 address with a port. Listen accepts port 0.
-Both users must authorize pairing. Enter the listener's code on the connector.
-The listener must then approve the intended peer.
+Approve the intended peer on the listener. Enter the listener's code on the connector.
 ";
 
 pub fn parse(args: impl Iterator<Item = OsString>) -> Result<Action, String> {
@@ -237,7 +236,13 @@ async fn workflow(
     }
     let authorized = exchange
         .authorize_pairing(coordinator, async {
-            match terminal.approve("Authorize pairing? [y/N]: ").await {
+            if remote.is_some() {
+                return PairingAuthorization::Authorize;
+            }
+            match terminal
+                .approve("Allow pairing with this peer? [y/N]: ")
+                .await
+            {
                 Ok(true) => {
                     if let Err(error) = terminal.progress("Waiting for peer authorization...") {
                         terminal.error = Some(error);
@@ -267,28 +272,31 @@ async fn workflow(
     } else {
         None
     };
-    let confirmed = verification.confirm(async {
-        let decision = async {
-            if let Some(code) = code {
-                writeln!(terminal.output, "Verification code: {}\n\nEnter this code on the connecting device.\nConfirm that this is your intended peer.\n", *code)?;
-                drop(code);
-                Ok(if terminal.approve("Approve pairing? [y/N]: ").await? {
+    let confirmed = verification
+        .confirm(async {
+            let decision = async {
+                if let Some(code) = code {
+                    writeln!(
+                        terminal.output,
+                        "Verification code: {}\n\nEnter this code on the connecting device.\n",
+                        *code
+                    )?;
+                    drop(code);
                     terminal.progress("Waiting for peer confirmation...")?;
-                    PairingDecision::Approve
+                    Ok(PairingDecision::Approve)
                 } else {
-                    PairingDecision::Reject
-                })
-            } else {
-                let code = terminal.prompt("Enter verification code: ").await?;
-                terminal.progress("Waiting for peer confirmation...")?;
-                Ok(PairingDecision::SubmitCode(code))
+                    let code = terminal.prompt("Enter verification code: ").await?;
+                    terminal.progress("Waiting for peer confirmation...")?;
+                    Ok(PairingDecision::SubmitCode(code))
+                }
             }
-        }.await;
-        decision.unwrap_or_else(|error| {
-            terminal.error = Some(error);
-            PairingDecision::Reject
+            .await;
+            decision.unwrap_or_else(|error| {
+                terminal.error = Some(error);
+                PairingDecision::Reject
+            })
         })
-    }).await;
+        .await;
     if let Some(error) = terminal.error.take() {
         return Err(error);
     }
