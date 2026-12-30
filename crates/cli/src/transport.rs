@@ -1,7 +1,7 @@
 use crate::trust;
 use clipsync_core::{
     Identity, Storage,
-    transport::{ControlConnection, ControlMessage, Endpoint},
+    transport::{Connection, ControlConnection, ControlMessage, Endpoint},
 };
 use ssh_key::{HashAlg, PublicKey, public::Ed25519PublicKey};
 use std::{
@@ -57,26 +57,12 @@ fn pin(path: &std::path::Path) -> Result<[u8; 32], String> {
 }
 
 pub fn run(action: Action) -> Result<(), String> {
-    let (bind, remote) = match action {
-        Action::Help => {
-            return io::stdout()
-                .write_all(HELP.as_bytes())
-                .map_err(|e| e.to_string());
-        }
-        Action::Listen(addr) => (addr, None),
-        Action::Connect(addr, file) => {
-            if addr.port() == 0 {
-                return Err("destination port must be nonzero".into());
-            }
-            let expected = file.as_deref().map(pin).transpose()?;
-            let bind = if addr.is_ipv4() {
-                SocketAddr::from(([0; 4], 0))
-            } else {
-                SocketAddr::from(([0; 8], 0))
-            };
-            (bind, Some((addr, expected)))
-        }
-    };
+    if action == Action::Help {
+        return io::stdout()
+            .write_all(HELP.as_bytes())
+            .map_err(|e| e.to_string());
+    }
+    let (bind, remote) = target(action)?;
     let storage = Storage::open_default().map_err(|e| e.to_string())?;
     let identity = Identity::load_or_create(&storage).map_err(|e| e.to_string())?;
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -110,24 +96,59 @@ pub fn run(action: Action) -> Result<(), String> {
         .map_err(|e| format!("transport failed: {e}"))
 }
 
+pub type Remote = Option<(SocketAddr, Option<[u8; 32]>)>;
+
+pub fn target(action: Action) -> Result<(SocketAddr, Remote), String> {
+    Ok(match action {
+        Action::Help => return Err("expected listen or connect".into()),
+        Action::Listen(addr) => (addr, None),
+        Action::Connect(addr, file) => {
+            if addr.port() == 0 {
+                return Err("destination port must be nonzero".into());
+            }
+            let expected = file.as_deref().map(pin).transpose()?;
+            let bind = if addr.is_ipv4() {
+                SocketAddr::from(([0; 4], 0))
+            } else {
+                SocketAddr::from(([0; 8], 0))
+            };
+            (bind, Some((addr, expected)))
+        }
+    })
+}
+
+pub fn fingerprint(connection: &Connection) -> ssh_key::Fingerprint {
+    let key = PublicKey::from(Ed25519PublicKey(connection.peer_key()));
+    key.fingerprint(HashAlg::Sha256)
+}
+
+pub async fn connect(
+    endpoint: &Endpoint,
+    remote: Remote,
+    output: &mut impl Write,
+) -> io::Result<Connection> {
+    if let Some((addr, expected)) = remote {
+        writeln!(output, "Connecting to {addr}")?;
+        output.flush()?;
+        tokio::time::timeout(Duration::from_secs(15), endpoint.connect(addr, expected)).await?
+    } else {
+        writeln!(output, "Listening on {}", endpoint.local_addr()?)?;
+        output.flush()?;
+        endpoint.accept().await
+    }
+}
+
 async fn establish(
     endpoint: &Endpoint,
     storage: &Storage,
     remote: Option<(SocketAddr, Option<[u8; 32]>)>,
     output: &mut impl Write,
 ) -> io::Result<ControlConnection> {
-    let connection = if let Some((addr, expected)) = remote {
-        writeln!(output, "Connecting to {addr}")?;
-        tokio::time::timeout(Duration::from_secs(15), endpoint.connect(addr, expected)).await??
-    } else {
-        writeln!(output, "Listening on {}", endpoint.local_addr()?)?;
-        endpoint.accept().await?
-    };
-    let key = PublicKey::from(Ed25519PublicKey(connection.peer_key()));
+    let connection = connect(endpoint, remote, output).await?;
     writeln!(
         output,
         "TLS authenticated remote identity: {}",
-        key.fingerprint(HashAlg::Sha256)
+        fingerprint(&connection)
     )?;
     let evaluated = connection.evaluate(storage).await?;
     writeln!(output, "Local trust: {:?}", evaluated.trust())?;

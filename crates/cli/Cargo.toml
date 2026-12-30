@@ -12,5 +12,7 @@ clipsync-core.workspace = true
 tokio = { version = "1.55.1", default-features = false, features = ["rt", "macros", "signal", "sync", "time"] }
 ssh-key = { version = "0.7.1", default-features = false, features = ["std", "ed25519"] }
 
+zeroize = "1"
+
 [dev-dependencies]
 tempfile = "3.27.0"

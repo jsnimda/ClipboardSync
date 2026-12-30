@@ -1,4 +1,5 @@
 use clipsync_core::{Identity, Storage};
+mod pair;
 mod transport;
 mod trust;
 use std::{
@@ -8,12 +9,13 @@ use std::{
     process::ExitCode,
 };
 
-const HELP: &str = "Usage: clipsync [identity | trust | transport | --help | -h]
+const HELP: &str = "Usage: clipsync [identity | trust | transport | pair | --help | -h]
 
 Commands:
   identity    Show the local device identity
   trust       Manage peer trust (see clipsync trust --help)
   transport   Diagnose secure peer connections (see clipsync transport --help)
+  pair        Pair two devices (see clipsync pair --help)
   -h, --help  Show this help
 ";
 
@@ -23,6 +25,7 @@ enum Command {
     Identity,
     Trust(trust::Action),
     Transport(transport::Action),
+    Pair(transport::Action),
 }
 
 fn parse_command(mut args: impl Iterator<Item = OsString>) -> Result<Command, String> {
@@ -31,6 +34,7 @@ fn parse_command(mut args: impl Iterator<Item = OsString>) -> Result<Command, St
         Some(arg) if arg == "-h" || arg == "--help" => Command::Help,
         Some(arg) if arg == "identity" => Command::Identity,
         Some(arg) if arg == "trust" => return trust::parse(args).map(Command::Trust),
+        Some(arg) if arg == "pair" => return pair::parse(args).map(Command::Pair),
         Some(arg) if arg == "transport" => return transport::parse(args).map(Command::Transport),
         Some(arg) => return Err(format!("unknown command {arg:?}")),
     };
@@ -69,6 +73,7 @@ fn main() -> ExitCode {
             .map_err(|err| err.to_string()),
         Ok(Command::Identity) => show_identity(),
         Ok(Command::Trust(action)) => trust::run(action),
+        Ok(Command::Pair(action)) => pair::run(action),
         Ok(Command::Transport(action)) => transport::run(action),
         Err(err) => Err(format!("{err}\n\n{HELP}")),
     };
